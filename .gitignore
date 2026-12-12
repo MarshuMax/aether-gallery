@@ -1,0 +1,31 @@
+# Gradle & Kotlin
+.gradle/
+.kotlin/
+build/
+*/build/
+*/*/build/
+*.hprof
+
+# Android / Local Config
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+
+# Rust build artifacts & machine-specific NDK linker path
+rust-core/target/
+rust-core/.cargo/config.toml
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.swp
+*~
+captures/
+.externalNativeBuild/
+.cxx/
