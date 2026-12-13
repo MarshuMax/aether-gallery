@@ -271,6 +271,7 @@ jobs:
             if [ "$do_sign" = "true" ]; then
               local final_apk="$OUT_DIR/${out_base}.apk"
               "$APKSIGNER" sign \
+                --v4-signing-enabled false \
                 --ks "$ks_path" \
                 --ks-key-alias "$key_alias" \
                 --ks-pass "pass:$ks_pass" \
