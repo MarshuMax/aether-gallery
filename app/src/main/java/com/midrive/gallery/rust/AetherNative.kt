@@ -233,6 +233,8 @@ object AetherNative {
         localCreateTimeMs: Long,
         localModifyTimeMs: Long,
         sourcePath: String,
+        expectedSizeBytes: Long,
+        expectedSha1: String,
     ): String?
 
     @JvmStatic
@@ -245,6 +247,8 @@ object AetherNative {
         localCreateTimeMs: Long,
         localModifyTimeMs: Long,
         rawFd: Int,
+        expectedSizeBytes: Long,
+        expectedSha1: String,
     ): String?
 
     @JvmStatic

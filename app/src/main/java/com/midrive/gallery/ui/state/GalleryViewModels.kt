@@ -139,13 +139,16 @@ class TimelineViewModel(
     } else {
         repository.observeAlbumItems(bucketFilter, DisplayFilter.ALL)
             .map { items ->
+                var allCount = 0
                 var localOnly = 0
                 var cloudOnly = 0
                 var both = 0
                 var releasableBytes = 0L
                 for (item in items) {
+                    if (item.displayState == DisplayState.LOCAL_ONLY && item.isSlimThumbnail) continue
+                    allCount++
                     when (item.displayState) {
-                        DisplayState.LOCAL_ONLY -> localOnly++
+                        DisplayState.LOCAL_ONLY -> if (!item.isSlimThumbnail) localOnly++
                         DisplayState.CLOUD_ONLY -> cloudOnly++
                         DisplayState.BOTH -> {
                             both++
@@ -154,7 +157,7 @@ class TimelineViewModel(
                     }
                 }
                 MediaCounts(
-                    allCount = items.size,
+                    allCount = allCount,
                     localOnlyCount = localOnly,
                     cloudOnlyCount = cloudOnly,
                     bothCount = both,
@@ -187,7 +190,7 @@ class TimelineViewModel(
                     count++
                     totalBytes += item.sizeBytes.coerceAtLeast(0L)
                     if (item.displayState == DisplayState.BOTH) bothCount++
-                    if (item.displayState == DisplayState.LOCAL_ONLY) localOnlyCount++
+                    if (item.displayState == DisplayState.LOCAL_ONLY && !item.isSlimThumbnail) localOnlyCount++
                 }
             }
             SelectionStats(

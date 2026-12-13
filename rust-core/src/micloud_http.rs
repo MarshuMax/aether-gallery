@@ -1,6 +1,7 @@
+use crate::exif_parser::{self, SlimDetectResult};
 use crate::hasher::{
     compute_kss_hashes_path, compute_kss_hashes_raw_fd, compute_kss_hashes_reader, to_lower_hex,
-    PreadReader, KSS_BLOCK_SIZE,
+    FileHashSummary, PreadReader, KSS_BLOCK_SIZE,
 };
 use crate::micloud_types::*;
 use base64::Engine;
@@ -221,6 +222,22 @@ fn sanitize_transport_error(t: &ureq::Transport) -> String {
     sanitize_url_for_log(&t.to_string())
 }
 
+fn is_retryable_presend_kind(kind: ureq::ErrorKind) -> bool {
+    matches!(
+        kind,
+        ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::ProxyConnect
+    )
+}
+
+/// Strictly pre-send-only retry predicate for non-idempotent POST requests:
+/// ONLY retries DNS resolution, TCP connect, or proxy connect failures — NEVER `Io`,
+/// read timeout, connection reset, or broken pipe after the request may have been sent.
+fn is_retryable_presend_transport(t: &ureq::Transport) -> bool {
+    is_retryable_presend_kind(t.kind())
+}
+
 fn is_retryable_transport(t: &ureq::Transport) -> bool {
     if matches!(
         t.kind(),
@@ -241,12 +258,9 @@ fn is_retryable_transport(t: &ureq::Transport) -> bool {
         || lower.contains("dns failed")
 }
 
-/// Executes an HTTP call with automatic retry on transient mobile transport failures
-/// (`Dns`, `ConnectionFailed`, stale keep-alive `ECONNABORTED`/`ECONNRESET`).
-/// Passes `force_fresh_conn = true` on retries so the caller routes through `FRESH_HTTP_AGENT`
-/// (zero idle connection pool) and bypasses dead HyperOS `SOCK_DESTROY`-ed sockets.
-fn call_with_transport_retry<F>(
+fn call_with_transport_retry_pred<F>(
     max_attempts: usize,
+    is_retryable: fn(&ureq::Transport) -> bool,
     mut make_call: F,
 ) -> Result<ureq::Response, ureq::Error>
 where
@@ -259,7 +273,7 @@ where
         match make_call(force_fresh_conn) {
             Ok(resp) => return Ok(resp),
             Err(ureq::Error::Transport(t))
-                if attempt + 1 < attempts && is_retryable_transport(&t) =>
+                if attempt + 1 < attempts && is_retryable(&t) =>
             {
                 let delay_ms = backoffs_ms.get(attempt).copied().unwrap_or(1000);
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -268,6 +282,33 @@ where
         }
     }
     unreachable!()
+}
+
+/// Executes an idempotent HTTP call with automatic retry on transient mobile transport failures
+/// (`Dns`, `ConnectionFailed`, stale keep-alive `ECONNABORTED`/`ECONNRESET`).
+/// Passes `force_fresh_conn = true` on retries so the caller routes through `FRESH_HTTP_AGENT`
+/// (zero idle connection pool) and bypasses dead HyperOS `SOCK_DESTROY`-ed sockets.
+fn call_with_transport_retry<F>(
+    max_attempts: usize,
+    make_call: F,
+) -> Result<ureq::Response, ureq::Error>
+where
+    F: FnMut(bool) -> Result<ureq::Response, ureq::Error>,
+{
+    call_with_transport_retry_pred(max_attempts, is_retryable_transport, make_call)
+}
+
+/// Executes a non-idempotent POST call with pre-send-only transport retries
+/// (`Dns`, `ConnectionFailed`, `ProxyConnect`) so a request that may already have reached
+/// the server is never re-sent to create duplicate cloud entries.
+fn call_with_presend_transport_retry<F>(
+    max_attempts: usize,
+    make_call: F,
+) -> Result<ureq::Response, ureq::Error>
+where
+    F: FnMut(bool) -> Result<ureq::Response, ureq::Error>,
+{
+    call_with_transport_retry_pred(max_attempts, is_retryable_presend_transport, make_call)
 }
 
 fn read_to_end_capped<R: Read>(
@@ -453,7 +494,7 @@ fn execute_imi_post_form(
     form_pairs.push(("serviceToken", &cfg.service_token));
     let cookie = cookie_header(cfg);
 
-    let resp = match call_with_transport_retry(MAX_TRANSPORT_RETRIES, |fresh| {
+    let resp = match call_with_presend_transport_retry(MAX_TRANSPORT_RETRIES, |fresh| {
         execute_with_safe_redirects(
             &HTTP_AGENT,
             "POST",
@@ -1404,12 +1445,42 @@ fn fetch_binary_authenticated(
     }
 }
 
+fn verify_upload_pinning(
+    summary: &FileHashSummary,
+    expected_size_bytes: Option<u64>,
+    expected_sha1: Option<&str>,
+) -> Result<(), MiCloudError> {
+    if let Some(exp_size) = expected_size_bytes.filter(|&s| s > 0) {
+        if summary.total_size != exp_size {
+            return Err(MiCloudError::storage_error(
+                format!(
+                    "待上传文件大小与预期不一致 (预期 {} 字节，实际 {} 字节)，已拦截上传",
+                    exp_size, summary.total_size
+                ),
+                50005,
+            ));
+        }
+    }
+    if let Some(exp_sha1) = expected_sha1.map(str::trim).filter(|s| !s.is_empty()) {
+        if !summary.whole_sha1.eq_ignore_ascii_case(exp_sha1) {
+            return Err(MiCloudError::storage_error(
+                "待上传文件 SHA-1 指纹与预期不一致，已拦截上传",
+                50005,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates Gallery Step 1 `/gallery/user/full` response.
 /// Never treats missing `kss` as rapid-upload unless `fileExists`/`existed`/`exists` is EXPLICITLY `true`
 /// (prevents silent fake-backup when server omits `kss` due to quota or server error).
-fn parse_gallery_create_upload_response(
-    create_resp: &Value,
-) -> Result<(String, bool, Option<&Value>), MiCloudError> {
+/// Also verifies rapid-dedup `content` SHA-1 / size match the local original file when provided.
+fn parse_gallery_create_upload_response<'a>(
+    create_resp: &'a Value,
+    local_sha1: &str,
+    local_size: u64,
+) -> Result<(String, bool, Option<&'a Value>), MiCloudError> {
     let create_data = create_resp
         .get("data")
         .filter(|v| v.is_object())
@@ -1427,18 +1498,36 @@ fn parse_gallery_create_upload_response(
         .or_else(|| val_bool(create_data, "exists"));
 
     if explicit_exists == Some(true) {
-        if let Some(status) = create_data
-            .get("content")
-            .and_then(|c| val_str(c, "status"))
-        {
-            if matches!(
-                status.to_ascii_lowercase().as_str(),
-                "deleted" | "purged" | "trash"
-            ) {
-                return Err(MiCloudError::storage_error(
-                    format!("云相册秒传返回异常状态 (status={status})，已拦截"),
-                    50005,
-                ));
+        if let Some(content) = create_data.get("content").filter(|v| v.is_object()) {
+            if let Some(status) = val_str(content, "status") {
+                if matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "deleted" | "purged" | "trash"
+                ) {
+                    return Err(MiCloudError::storage_error(
+                        format!("云相册秒传返回异常状态 (status={status})，已拦截"),
+                        50005,
+                    ));
+                }
+            }
+            if let Some(remote_sha1) = val_str(content, "sha1")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !remote_sha1.eq_ignore_ascii_case(local_sha1) {
+                    return Err(MiCloudError::storage_error(
+                        "云端秒传返回文件指纹与本地原件不一致，已拦截",
+                        50005,
+                    ));
+                }
+            }
+            if let Some(remote_size) = val_i64(content, "size").filter(|&s| s > 0) {
+                if (remote_size as u64) != local_size {
+                    return Err(MiCloudError::storage_error(
+                        "云端秒传返回文件指纹与本地原件不一致，已拦截",
+                        50005,
+                    ));
+                }
             }
         }
         return Ok((fid, true, None));
@@ -1487,8 +1576,16 @@ pub fn gallery_upload_file<P: AsRef<Path>>(
     local_create_time_ms: i64,
     local_modify_time_ms: i64,
     source_path: P,
+    expected_size_bytes: Option<u64>,
+    expected_sha1: Option<&str>,
 ) -> Result<(RustUploadResult, RefreshedCookies), MiCloudError> {
     let path = source_path.as_ref();
+    if let SlimDetectResult::Found(_) = exif_parser::detect_slim_sha1_path_tristate(path) {
+        return Err(MiCloudError::invalid_params(
+            "检测到小米云端缩略图，已拦截上传以防顶包或重复备份",
+            10008,
+        ));
+    }
     let meta = fs::metadata(path)
         .map_err(|e| MiCloudError::invalid_params(format!("无法读取待上传文件: {e}"), 10008))?;
     let size_bytes = meta.len();
@@ -1502,14 +1599,21 @@ pub fn gallery_upload_file<P: AsRef<Path>>(
         validate_cloud_id(parent_id, "parentId")?;
     }
 
+    let safe_name = sanitize_file_name(file_name);
+    let summary = compute_kss_hashes_path(path, KSS_BLOCK_SIZE)
+        .map_err(|e| MiCloudError::storage_error(format!("计算文件哈希失败: {e}"), 50005))?;
+    if summary.total_size == 0 {
+        return Err(MiCloudError::invalid_params("小米云相册不支持上传 0 字节空文件", 10008));
+    }
+    if summary.total_size > MAX_SINGLE_FILE_BYTES {
+        return Err(MiCloudError::file_too_large());
+    }
+    verify_upload_pinning(&summary, expected_size_bytes, expected_sha1)?;
+
     let mut active_cfg = cfg.clone();
     let mut cookies = RefreshedCookies::default();
     ensure_gallery_prepared(&active_cfg, &mut cookies)?;
     sync_active_token(&mut active_cfg, &cookies);
-
-    let safe_name = sanitize_file_name(file_name);
-    let summary = compute_kss_hashes_path(path, KSS_BLOCK_SIZE)
-        .map_err(|e| MiCloudError::storage_error(format!("计算文件哈希失败: {e}"), 50005))?;
 
     let group_id = if parent_id.is_empty() || parent_id == ROOT_FOLDER_ID {
         CAMERA_ALBUM_ID
@@ -1559,7 +1663,8 @@ pub fn gallery_upload_file<P: AsRef<Path>>(
     )?;
     sync_active_token(&mut active_cfg, &cookies);
 
-    let (fid, rapid, kss_opt) = parse_gallery_create_upload_response(&create_resp)?;
+    let (fid, rapid, kss_opt) =
+        parse_gallery_create_upload_response(&create_resp, &summary.whole_sha1, summary.total_size)?;
     if rapid {
         return Ok((
             RustUploadResult {
@@ -1614,7 +1719,15 @@ pub fn gallery_upload_raw_fd(
     local_create_time_ms: i64,
     local_modify_time_ms: i64,
     raw_fd: i32,
+    expected_size_bytes: Option<u64>,
+    expected_sha1: Option<&str>,
 ) -> Result<(RustUploadResult, RefreshedCookies), MiCloudError> {
+    if let SlimDetectResult::Found(_) = exif_parser::detect_slim_sha1_raw_fd_tristate(raw_fd) {
+        return Err(MiCloudError::invalid_params(
+            "检测到小米云端缩略图，已拦截上传以防顶包或重复备份",
+            10008,
+        ));
+    }
     let summary = compute_kss_hashes_raw_fd(raw_fd, KSS_BLOCK_SIZE)
         .map_err(|e| MiCloudError::storage_error(format!("计算文件哈希失败: {e}"), 50005))?;
     if summary.total_size == 0 {
@@ -1626,6 +1739,7 @@ pub fn gallery_upload_raw_fd(
     if !parent_id.is_empty() && parent_id != ROOT_FOLDER_ID {
         validate_cloud_id(parent_id, "parentId")?;
     }
+    verify_upload_pinning(&summary, expected_size_bytes, expected_sha1)?;
 
     let mut active_cfg = cfg.clone();
     let mut cookies = RefreshedCookies::default();
@@ -1681,7 +1795,8 @@ pub fn gallery_upload_raw_fd(
     )?;
     sync_active_token(&mut active_cfg, &cookies);
 
-    let (fid, rapid, kss_opt) = parse_gallery_create_upload_response(&create_resp)?;
+    let (fid, rapid, kss_opt) =
+        parse_gallery_create_upload_response(&create_resp, &summary.whole_sha1, summary.total_size)?;
     if rapid {
         return Ok((
             RustUploadResult {
@@ -1893,6 +2008,53 @@ fn is_drive_record_deleted(data: &Value) -> bool {
     false
 }
 
+/// Validates Xiaomi Drive `files/create` rapid-dedup (`exists == true`) payload across
+/// top-level `data` as well as optional nested `fileInfo` / `record` objects:
+/// - Rejects deleted/trashed/purged records
+/// - Rejects mismatched non-empty `sha1` (case-insensitive) or mismatched positive `size`
+fn validate_drive_rapid_dedup_response(
+    create_data: &Value,
+    local_sha1: &str,
+    local_size: u64,
+) -> Result<String, MiCloudError> {
+    let file_info = create_data.get("fileInfo").filter(|v| v.is_object());
+    let record = create_data.get("record").filter(|v| v.is_object());
+    let existing_id = val_id(create_data, "id")
+        .or_else(|| file_info.and_then(|o| val_id(o, "id")))
+        .or_else(|| record.and_then(|o| val_id(o, "id")))
+        .ok_or_else(|| MiCloudError::storage_error("秒传响应缺少文件 ID", 50005))?;
+
+    for obj in [Some(create_data), file_info, record].into_iter().flatten() {
+        if is_drive_record_deleted(obj) {
+            return Err(MiCloudError::storage_error(
+                "云盘秒传返回记录状态或指纹与本地原件不一致，已拦截",
+                50005,
+            ));
+        }
+        if let Some(remote_sha1) = val_str(obj, "sha1")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !remote_sha1.eq_ignore_ascii_case(local_sha1) {
+                return Err(MiCloudError::storage_error(
+                    "云盘秒传返回记录状态或指纹与本地原件不一致，已拦截",
+                    50005,
+                ));
+            }
+        }
+        if let Some(remote_size) = val_i64(obj, "size").filter(|&s| s > 0) {
+            if (remote_size as u64) != local_size {
+                return Err(MiCloudError::storage_error(
+                    "云盘秒传返回记录状态或指纹与本地原件不一致，已拦截",
+                    50005,
+                ));
+            }
+        }
+    }
+
+    Ok(existing_id)
+}
+
 pub fn drive_get_file_detail(
     cfg: &RustSessionConfig,
     file_id: &str,
@@ -2050,10 +2212,18 @@ pub fn drive_upload_file<P: AsRef<Path>>(
     local_create_time_ms: i64,
     local_modify_time_ms: i64,
     source_path: P,
+    expected_size_bytes: Option<u64>,
+    expected_sha1: Option<&str>,
 ) -> Result<(RustUploadResult, RefreshedCookies), MiCloudError> {
     validate_cloud_id(parent_id, "parentId")?;
     validate_drive_name(file_name)?;
     let path = source_path.as_ref();
+    if let SlimDetectResult::Found(_) = exif_parser::detect_slim_sha1_path_tristate(path) {
+        return Err(MiCloudError::invalid_params(
+            "检测到小米云端缩略图，已拦截上传以防顶包或重复备份",
+            10008,
+        ));
+    }
     let meta = fs::metadata(path)
         .map_err(|e| MiCloudError::invalid_params(format!("无法读取待上传文件: {e}"), 10008))?;
     let size_bytes = meta.len();
@@ -2066,6 +2236,13 @@ pub fn drive_upload_file<P: AsRef<Path>>(
 
     let summary = compute_kss_hashes_path(path, KSS_BLOCK_SIZE)
         .map_err(|e| MiCloudError::storage_error(format!("计算文件哈希失败: {e}"), 50005))?;
+    if summary.total_size == 0 {
+        return Err(MiCloudError::invalid_params("小米云盘不支持上传 0 字节空文件", 10008));
+    }
+    if summary.total_size > MAX_SINGLE_FILE_BYTES {
+        return Err(MiCloudError::file_too_large());
+    }
+    verify_upload_pinning(&summary, expected_size_bytes, expected_sha1)?;
 
     let data_json = json!({
         "fileName": file_name,
@@ -2112,8 +2289,11 @@ pub fn drive_upload_file<P: AsRef<Path>>(
         .ok_or_else(|| MiCloudError::storage_error("创建上传响应缺少 data", 50005))?;
 
     if val_bool(create_data, "exists").unwrap_or(false) {
-        let existing_id = val_id(create_data, "id")
-            .ok_or_else(|| MiCloudError::storage_error("秒传响应缺少文件 ID", 50005))?;
+        let existing_id = validate_drive_rapid_dedup_response(
+            create_data,
+            &summary.whole_sha1,
+            summary.total_size,
+        )?;
         return Ok((
             RustUploadResult {
                 file_id: existing_id,
@@ -2228,8 +2408,11 @@ pub fn drive_upload_bytes(
         .filter(|v| v.is_object())
         .ok_or_else(|| MiCloudError::storage_error("创建上传响应缺少 data", 50005))?;
     if val_bool(create_data, "exists").unwrap_or(false) {
-        let id = val_id(create_data, "id")
-            .ok_or_else(|| MiCloudError::storage_error("秒传响应缺少文件 ID", 50005))?;
+        let id = validate_drive_rapid_dedup_response(
+            create_data,
+            &summary.whole_sha1,
+            summary.total_size,
+        )?;
         return Ok((
             RustUploadResult {
                 file_id: id,
@@ -2294,9 +2477,17 @@ pub fn drive_upload_raw_fd(
     local_create_time_ms: i64,
     local_modify_time_ms: i64,
     raw_fd: i32,
+    expected_size_bytes: Option<u64>,
+    expected_sha1: Option<&str>,
 ) -> Result<(RustUploadResult, RefreshedCookies), MiCloudError> {
     validate_cloud_id(parent_id, "parentId")?;
     validate_drive_name(file_name)?;
+    if let SlimDetectResult::Found(_) = exif_parser::detect_slim_sha1_raw_fd_tristate(raw_fd) {
+        return Err(MiCloudError::invalid_params(
+            "检测到小米云端缩略图，已拦截上传以防顶包或重复备份",
+            10008,
+        ));
+    }
     let summary = compute_kss_hashes_raw_fd(raw_fd, KSS_BLOCK_SIZE)
         .map_err(|e| MiCloudError::storage_error(format!("计算文件哈希失败: {e}"), 50005))?;
     if summary.total_size == 0 {
@@ -2305,6 +2496,7 @@ pub fn drive_upload_raw_fd(
     if summary.total_size > MAX_SINGLE_FILE_BYTES {
         return Err(MiCloudError::file_too_large());
     }
+    verify_upload_pinning(&summary, expected_size_bytes, expected_sha1)?;
 
     let data_json = json!({
         "fileName": file_name,
@@ -2351,8 +2543,11 @@ pub fn drive_upload_raw_fd(
         .ok_or_else(|| MiCloudError::storage_error("创建上传响应缺少 data", 50005))?;
 
     if val_bool(create_data, "exists").unwrap_or(false) {
-        let existing_id = val_id(create_data, "id")
-            .ok_or_else(|| MiCloudError::storage_error("秒传响应缺少文件 ID", 50005))?;
+        let existing_id = validate_drive_rapid_dedup_response(
+            create_data,
+            &summary.whole_sha1,
+            summary.total_size,
+        )?;
         return Ok((
             RustUploadResult {
                 file_id: existing_id,
@@ -2903,7 +3098,7 @@ fn upload_single_kss_block(
         );
         // Intentionally NO i.mi.com cookies sent to KSS nodes.
         let payload = &block_data[chunk_pos..];
-        let resp = match call_with_transport_retry(MAX_TRANSPORT_RETRIES, |fresh| {
+        let resp = match call_with_presend_transport_retry(MAX_TRANSPORT_RETRIES, |fresh| {
             execute_with_safe_redirects(
                 &HTTP_AGENT,
                 "POST",
@@ -3053,36 +3248,92 @@ mod tests {
 
     #[test]
     fn gallery_create_upload_rejects_missing_kss_when_file_exists_false_or_absent() {
+        let local_sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let local_size = 4096u64;
+
         // Explicit fileExists=false with missing kss -> MUST error (never silent rapid upload!)
         let resp_false = serde_json::json!({
             "code": 0,
             "data": { "content": { "id": "999" }, "fileExists": false }
         });
-        assert!(parse_gallery_create_upload_response(&resp_false).is_err());
+        assert!(parse_gallery_create_upload_response(&resp_false, local_sha1, local_size).is_err());
 
         // Missing fileExists AND missing kss -> MUST error
         let resp_missing = serde_json::json!({
             "code": 0,
             "data": { "content": { "id": "999" } }
         });
-        assert!(parse_gallery_create_upload_response(&resp_missing).is_err());
+        assert!(parse_gallery_create_upload_response(&resp_missing, local_sha1, local_size).is_err());
 
         // Explicit fileExists=true with active status -> valid rapid upload
         let resp_rapid = serde_json::json!({
             "code": 0,
             "data": { "content": { "id": "999", "status": "custom" }, "fileExists": true }
         });
-        let (fid, rapid, kss) = parse_gallery_create_upload_response(&resp_rapid).unwrap();
+        let (fid, rapid, kss) =
+            parse_gallery_create_upload_response(&resp_rapid, local_sha1, local_size).unwrap();
         assert_eq!(fid, "999");
         assert!(rapid);
         assert!(kss.is_none());
+
+        // Explicit fileExists=true with matching sha1 (case-insensitive) and size -> valid rapid upload
+        let resp_rapid_match = serde_json::json!({
+            "code": 0,
+            "data": {
+                "content": {
+                    "id": "999",
+                    "status": "custom",
+                    "sha1": local_sha1.to_ascii_uppercase(),
+                    "size": local_size
+                },
+                "fileExists": true
+            }
+        });
+        assert!(parse_gallery_create_upload_response(&resp_rapid_match, local_sha1, local_size).is_ok());
+
+        // Explicit fileExists=true with mismatched sha1 -> MUST error
+        let resp_bad_sha1 = serde_json::json!({
+            "code": 0,
+            "data": {
+                "content": {
+                    "id": "999",
+                    "status": "custom",
+                    "sha1": "ffffffffffffffffffffffffffffffffffffffff",
+                    "size": local_size
+                },
+                "fileExists": true
+            }
+        });
+        let err_sha1 =
+            parse_gallery_create_upload_response(&resp_bad_sha1, local_sha1, local_size).unwrap_err();
+        assert_eq!(err_sha1.kind, "STORAGE_ERROR");
+        assert_eq!(err_sha1.code, 50005);
+        assert!(err_sha1.message.contains("指纹与本地原件不一致"));
+
+        // Explicit fileExists=true with mismatched positive size -> MUST error
+        let resp_bad_size = serde_json::json!({
+            "code": 0,
+            "data": {
+                "content": {
+                    "id": "999",
+                    "status": "custom",
+                    "sha1": local_sha1,
+                    "size": 1234
+                },
+                "fileExists": true
+            }
+        });
+        let err_size =
+            parse_gallery_create_upload_response(&resp_bad_size, local_sha1, local_size).unwrap_err();
+        assert_eq!(err_size.kind, "STORAGE_ERROR");
+        assert_eq!(err_size.code, 50005);
 
         // Explicit fileExists=true with deleted status -> MUST error
         let resp_deleted = serde_json::json!({
             "code": 0,
             "data": { "content": { "id": "999", "status": "deleted" }, "fileExists": true }
         });
-        assert!(parse_gallery_create_upload_response(&resp_deleted).is_err());
+        assert!(parse_gallery_create_upload_response(&resp_deleted, local_sha1, local_size).is_err());
 
         // Step 3 commit response rejects non-OK kss.stat and adopts canonical id
         let commit_bad = serde_json::json!({ "data": { "kss": { "stat": "FAILED" } } });
@@ -3207,5 +3458,416 @@ mod tests {
         assert!(probe_download_spec_size(&VERIFY_HTTP_AGENT, &zero_spec).is_err());
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn presend_retry_only_allows_dns_connect_proxy_and_post_never_retries_after_send() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        // 1. Predicate strictly allows pre-send error kinds only
+        assert!(is_retryable_presend_kind(ureq::ErrorKind::Dns));
+        assert!(is_retryable_presend_kind(ureq::ErrorKind::ConnectionFailed));
+        assert!(is_retryable_presend_kind(ureq::ErrorKind::ProxyConnect));
+        assert!(!is_retryable_presend_kind(ureq::ErrorKind::Io));
+        assert!(!is_retryable_presend_kind(ureq::ErrorKind::BadStatus));
+        assert!(!is_retryable_presend_kind(ureq::ErrorKind::BadHeader));
+        assert!(!is_retryable_presend_kind(ureq::ErrorKind::TooManyRedirects));
+        assert!(!is_retryable_presend_kind(ureq::ErrorKind::InvalidUrl));
+
+        // 2. execute_imi_post_form MUST NOT retry when socket drops after receiving POST request (Io)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            // Only accept once; if a buggy retry connects again, accept_timeout won't mask it
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                drop(stream); // simulates post-send Io / UnexpectedEof
+            }
+        });
+
+        let cfg = RustSessionConfig {
+            user_id: "1".into(),
+            service_token: "tok".into(),
+            i_mi_base_url: format!("http://{addr}"),
+            list_gap_ms: 0,
+        };
+        let mut cookies = RefreshedCookies::default();
+        let err = execute_imi_post_form(&cfg, &["gallery", "user", "full"], &[("k", "v")], &mut cookies);
+        assert!(err.is_err());
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. call_with_presend_transport_retry DOES retry on pre-send ConnectionFailed
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"code\":0}",
+                );
+            }
+        });
+        let mut attempts = 0usize;
+        let mut saw_fresh_retry = false;
+        let resp = call_with_presend_transport_retry(3, |fresh| {
+            attempts += 1;
+            if attempts == 1 {
+                FRESH_HTTP_AGENT
+                    .post(&format!("http://127.0.0.1:{dead_port}/dead"))
+                    .send_form(&[("a", "b")])
+            } else {
+                saw_fresh_retry = fresh;
+                FRESH_HTTP_AGENT
+                    .post(&format!("http://{ok_addr}/ok"))
+                    .send_form(&[("a", "b")])
+            }
+        })
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(attempts, 2);
+        assert!(saw_fresh_retry);
+        ok_handle.join().unwrap();
+    }
+
+    #[test]
+    fn pre_upload_blocks_slim_thumbnails_and_pinning_mismatches_before_network() {
+        use std::os::unix::io::AsRawFd;
+
+        // Build a minimal valid Xiaomi slim JPEG (with {"sha1":"..."} EXIF UserComment)
+        let orig_sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let comment = format!("ASCII\0\0\0{{\"sha1\":\"{orig_sha1}\"}}");
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9286u16.to_le_bytes());
+        tiff.extend_from_slice(&7u16.to_le_bytes());
+        tiff.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&44u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(comment.as_bytes());
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut slim_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        slim_jpeg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        slim_jpeg.extend_from_slice(&app1);
+        slim_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let pid = std::process::id();
+        let slim_path = std::env::temp_dir().join(format!("aether_slim_block_{pid}.jpg"));
+        let normal_path = std::env::temp_dir().join(format!("aether_pin_check_{pid}.jpg"));
+        fs::write(&slim_path, &slim_jpeg).unwrap();
+        let normal_bytes = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xDA, 0x00, 0x02,
+            0xFF, 0xD9,
+        ];
+        fs::write(&normal_path, &normal_bytes).unwrap();
+        let normal_summary = compute_kss_hashes_path(&normal_path, KSS_BLOCK_SIZE).unwrap();
+
+        // Point base URL at an unreachable port — if any network call were attempted, we'd get NETWORK_ERROR
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let cfg = RustSessionConfig {
+            user_id: "1".into(),
+            service_token: "tok".into(),
+            i_mi_base_url: format!("http://127.0.0.1:{dead_port}"),
+            list_gap_ms: 0,
+        };
+
+        // 1. Slim thumbnail MUST be blocked pre-network on all 4 upload entrypoints (code=10008, INVALID_PARAMS)
+        let e1 = gallery_upload_file(&cfg, "1", "a.jpg", "image/jpeg", 0, 0, &slim_path, None, None)
+            .unwrap_err();
+        assert_eq!(e1.kind, "INVALID_PARAMS");
+        assert_eq!(e1.code, 10008);
+
+        let slim_file = File::open(&slim_path).unwrap();
+        let e2 = gallery_upload_raw_fd(
+            &cfg,
+            "1",
+            "a.jpg",
+            "image/jpeg",
+            0,
+            0,
+            slim_file.as_raw_fd(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e2.kind, "INVALID_PARAMS");
+        assert_eq!(e2.code, 10008);
+
+        let e3 = drive_upload_file(&cfg, "0", "a.jpg", "image/jpeg", 0, 0, &slim_path, None, None)
+            .unwrap_err();
+        assert_eq!(e3.kind, "INVALID_PARAMS");
+        assert_eq!(e3.code, 10008);
+
+        let e4 = drive_upload_raw_fd(
+            &cfg,
+            "0",
+            "a.jpg",
+            "image/jpeg",
+            0,
+            0,
+            slim_file.as_raw_fd(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e4.kind, "INVALID_PARAMS");
+        assert_eq!(e4.code, 10008);
+
+        // 2. Size mismatch MUST be blocked pre-network with STORAGE_ERROR (50005)
+        let e_sz_g = gallery_upload_file(
+            &cfg,
+            "1",
+            "ok.jpg",
+            "image/jpeg",
+            0,
+            0,
+            &normal_path,
+            Some(normal_summary.total_size + 1),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e_sz_g.kind, "STORAGE_ERROR");
+        assert_eq!(e_sz_g.code, 50005);
+
+        let normal_file = File::open(&normal_path).unwrap();
+        let e_sz_fd = drive_upload_raw_fd(
+            &cfg,
+            "0",
+            "ok.jpg",
+            "image/jpeg",
+            0,
+            0,
+            normal_file.as_raw_fd(),
+            Some(999_999),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e_sz_fd.kind, "STORAGE_ERROR");
+        assert_eq!(e_sz_fd.code, 50005);
+
+        // 3. SHA-1 mismatch MUST be blocked pre-network with STORAGE_ERROR (50005)
+        let wrong_sha1 = "ffffffffffffffffffffffffffffffffffffffff";
+        let e_sha_g = gallery_upload_raw_fd(
+            &cfg,
+            "1",
+            "ok.jpg",
+            "image/jpeg",
+            0,
+            0,
+            normal_file.as_raw_fd(),
+            Some(normal_summary.total_size),
+            Some(wrong_sha1),
+        )
+        .unwrap_err();
+        assert_eq!(e_sha_g.kind, "STORAGE_ERROR");
+        assert_eq!(e_sha_g.code, 50005);
+
+        let e_sha_d = drive_upload_file(
+            &cfg,
+            "0",
+            "ok.jpg",
+            "image/jpeg",
+            0,
+            0,
+            &normal_path,
+            Some(normal_summary.total_size),
+            Some(wrong_sha1),
+        )
+        .unwrap_err();
+        assert_eq!(e_sha_d.kind, "STORAGE_ERROR");
+        assert_eq!(e_sha_d.code, 50005);
+
+        // 4. Matching size + uppercase SHA-1 passes verify_upload_pinning cleanly
+        assert!(verify_upload_pinning(
+            &normal_summary,
+            Some(normal_summary.total_size),
+            Some(&normal_summary.whole_sha1.to_ascii_uppercase())
+        )
+        .is_ok());
+
+        let _ = fs::remove_file(&slim_path);
+        let _ = fs::remove_file(&normal_path);
+    }
+
+    #[test]
+    fn drive_rapid_dedup_rejects_deleted_and_fingerprint_mismatches() {
+        use std::os::unix::io::AsRawFd;
+
+        let local_sha1 = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"; // sha1("hello world")
+        let local_size = 11u64;
+
+        // 1. Valid active rapid-dedup (no sha1/size or matching sha1+size)
+        let ok_minimal = serde_json::json!({ "exists": true, "id": "drv_1" });
+        assert_eq!(
+            validate_drive_rapid_dedup_response(&ok_minimal, local_sha1, local_size).unwrap(),
+            "drv_1"
+        );
+        let ok_matching = serde_json::json!({
+            "exists": true,
+            "id": "drv_2",
+            "deleted": false,
+            "status": "normal",
+            "sha1": local_sha1.to_ascii_uppercase(),
+            "size": local_size,
+            "fileInfo": { "sha1": local_sha1, "size": local_size, "deleted": false }
+        });
+        assert_eq!(
+            validate_drive_rapid_dedup_response(&ok_matching, local_sha1, local_size).unwrap(),
+            "drv_2"
+        );
+        let ok_empty_optional = serde_json::json!({
+            "exists": true,
+            "id": "drv_3",
+            "sha1": "",
+            "size": 0
+        });
+        assert_eq!(
+            validate_drive_rapid_dedup_response(&ok_empty_optional, local_sha1, local_size).unwrap(),
+            "drv_3"
+        );
+
+        // 2. Deleted / trashed at top-level or nested fileInfo / record -> MUST reject
+        let deleted_cases = [
+            serde_json::json!({ "exists": true, "id": "d1", "deleted": true }),
+            serde_json::json!({ "exists": true, "id": "d2", "status": "deleted" }),
+            serde_json::json!({ "exists": true, "id": "d3", "status": "trashed" }),
+            serde_json::json!({ "exists": true, "id": "d4", "fileInfo": { "deleted": true } }),
+            serde_json::json!({ "exists": true, "id": "d5", "fileInfo": { "status": "trashed" } }),
+            serde_json::json!({ "exists": true, "id": "d6", "record": { "status": "deleted" } }),
+        ];
+        for case in &deleted_cases {
+            let err = validate_drive_rapid_dedup_response(case, local_sha1, local_size).unwrap_err();
+            assert_eq!(err.kind, "STORAGE_ERROR");
+            assert_eq!(err.code, 50005);
+            assert!(err.message.contains("状态或指纹与本地原件不一致"));
+        }
+
+        // 3. SHA-1 / size mismatch at top-level or nested fileInfo / record -> MUST reject
+        let mismatch_cases = [
+            serde_json::json!({
+                "exists": true, "id": "m1",
+                "sha1": "ffffffffffffffffffffffffffffffffffffffff", "size": local_size
+            }),
+            serde_json::json!({
+                "exists": true, "id": "m2",
+                "sha1": local_sha1, "size": 999
+            }),
+            serde_json::json!({
+                "exists": true, "id": "m3",
+                "fileInfo": { "sha1": "0000000000000000000000000000000000000000" }
+            }),
+            serde_json::json!({
+                "exists": true, "id": "m4",
+                "record": { "size": 42 }
+            }),
+        ];
+        for case in &mismatch_cases {
+            let err = validate_drive_rapid_dedup_response(case, local_sha1, local_size).unwrap_err();
+            assert_eq!(err.kind, "STORAGE_ERROR");
+            assert_eq!(err.code, 50005);
+            assert!(err.message.contains("状态或指纹与本地原件不一致"));
+        }
+
+        // 4. End-to-end loopback check through drive_upload_bytes, drive_upload_file, and drive_upload_raw_fd
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = vec![
+            // drive_upload_bytes -> mismatched sha1 -> reject
+            serde_json::json!({
+                "code": 0,
+                "data": { "exists": true, "id": "b1", "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 11 }
+            })
+            .to_string(),
+            // drive_upload_file -> deleted nested fileInfo -> reject
+            serde_json::json!({
+                "code": 0,
+                "data": { "exists": true, "id": "f1", "fileInfo": { "status": "trashed", "sha1": local_sha1, "size": 11 } }
+            })
+            .to_string(),
+            // drive_upload_raw_fd -> mismatched positive size -> reject
+            serde_json::json!({
+                "code": 0,
+                "data": { "exists": true, "id": "fd1", "sha1": local_sha1, "size": 12345 }
+            })
+            .to_string(),
+        ];
+        let handle = std::thread::spawn(move || {
+            for body in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let cfg = RustSessionConfig {
+            user_id: "1".into(),
+            service_token: "tok".into(),
+            i_mi_base_url: format!("http://{addr}"),
+            list_gap_ms: 0,
+        };
+        let pid = std::process::id();
+        let tmp_path = std::env::temp_dir().join(format!("aether_drive_dedup_{pid}.txt"));
+        fs::write(&tmp_path, b"hello world").unwrap();
+
+        let err_bytes =
+            drive_upload_bytes(&cfg, "0", "hello.txt", "text/plain", b"hello world").unwrap_err();
+        assert_eq!(err_bytes.kind, "STORAGE_ERROR");
+        assert_eq!(err_bytes.code, 50005);
+
+        let err_file =
+            drive_upload_file(&cfg, "0", "hello.txt", "text/plain", 0, 0, &tmp_path, None, None)
+                .unwrap_err();
+        assert_eq!(err_file.kind, "STORAGE_ERROR");
+        assert_eq!(err_file.code, 50005);
+
+        let tmp_file = File::open(&tmp_path).unwrap();
+        let err_fd = drive_upload_raw_fd(
+            &cfg,
+            "0",
+            "hello.txt",
+            "text/plain",
+            0,
+            0,
+            tmp_file.as_raw_fd(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_fd.kind, "STORAGE_ERROR");
+        assert_eq!(err_fd.code, 50005);
+
+        handle.join().unwrap();
+        let _ = fs::remove_file(&tmp_path);
     }
 }

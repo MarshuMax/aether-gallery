@@ -32,10 +32,20 @@ pub fn is_valid_sha1(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Parses Xiaomi Gallery's `UserCommentData` payload (raw UTF-8 JSON `{"ext":"jpg","sha1":"..."}`
-/// or padded/unpadded Base64-encoded JSON). Requires BOTH `"sha1"` (40-hex) AND non-empty `"ext"`
+/// Parses Xiaomi Gallery's `UserCommentData` payload (raw UTF-8 JSON `{"sha1":"..."}` /
+/// `{"ext":"jpg","sha1":"..."}` or padded/unpadded Base64-encoded JSON).
+/// Accepts only strict Xiaomi JSON objects whose keys are a subset of `{"sha1", "ext"}`
 /// so arbitrary bare 40-hex camera/editor comments are never misclassified as slim thumbnails.
 pub fn parse_xiaomi_slim_sha1(user_comment: &str) -> Option<String> {
+    parse_xiaomi_slim_sha1_with_mode(user_comment, false)
+}
+
+/// Parses Xiaomi Gallery's `UserCommentData` payload with configurable `"ext"` strictness:
+/// - `require_ext = false`: used for TIFF EXIF `UserComment` (`0x9286`) and MP4 `data` atoms
+///   where real Xiaomi slimmed JPEGs frequently omit `"ext"` (`{"sha1":"<40-hex>"}`).
+/// - `require_ext = true`: used for JPEG `COM (0xFE)` comment segments where BOTH valid non-empty
+///   `"ext"` and `"sha1"` are required so third-party comments never false-match.
+pub fn parse_xiaomi_slim_sha1_with_mode(user_comment: &str, require_ext: bool) -> Option<String> {
     let cleaned = user_comment.replace('\0', "");
     let cleaned = cleaned
         .trim()
@@ -47,7 +57,7 @@ pub fn parse_xiaomi_slim_sha1(user_comment: &str) -> Option<String> {
     }
 
     if let Some(json_slice) = extract_json_substring(cleaned) {
-        if let Some(sha1) = parse_sha1_from_json(json_slice) {
+        if let Some(sha1) = parse_sha1_from_json(json_slice, require_ext) {
             return Some(sha1);
         }
     }
@@ -57,7 +67,7 @@ pub fn parse_xiaomi_slim_sha1(user_comment: &str) -> Option<String> {
     if let Ok(decoded_bytes) = BASE64_LENIENT.decode(compact.as_bytes()) {
         if let Ok(decoded_str) = String::from_utf8(decoded_bytes) {
             if let Some(json_slice) = extract_json_substring(&decoded_str) {
-                if let Some(sha1) = parse_sha1_from_json(json_slice) {
+                if let Some(sha1) = parse_sha1_from_json(json_slice, require_ext) {
                     return Some(sha1);
                 }
             }
@@ -75,13 +85,34 @@ fn extract_json_substring(raw: &str) -> Option<&str> {
     Some(&raw[start..=end])
 }
 
-fn parse_sha1_from_json(json_str: &str) -> Option<String> {
+fn parse_sha1_from_json(json_str: &str, require_ext: bool) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let ext = v.get("ext")?.as_str()?.trim();
-    if ext.is_empty() || ext.len() > 16 {
+    let obj = v.as_object()?;
+    if !obj.keys().all(|k| k == "sha1" || k == "ext") {
         return None;
     }
-    let sha1 = v.get("sha1")?.as_str()?.trim().to_ascii_lowercase();
+    match obj.get("ext") {
+        None | Some(serde_json::Value::Null) => {
+            if require_ext {
+                return None;
+            }
+        }
+        Some(ext_val) => {
+            let ext = ext_val.as_str()?.trim();
+            if ext.is_empty() {
+                if require_ext {
+                    return None;
+                }
+            } else if ext.len() > 16
+                || ext
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+            {
+                return None;
+            }
+        }
+    }
+    let sha1 = obj.get("sha1")?.as_str()?.trim().to_ascii_lowercase();
     if is_valid_sha1(&sha1) {
         Some(sha1)
     } else {
@@ -218,20 +249,21 @@ where
 
     for _ in 0..MAX_CONTAINER_CHUNKS {
         if pos + 2 > file_len {
-            break;
+            // Reached EOF without SOS (0xDA) or EOI (0xD9) -> truncated JPEG.
+            return SlimDetectResult::Unsupported;
         }
         let mut b = [0u8; 1];
         if !read_exact_ra(read_at, pos, &mut b) {
-            break;
+            return SlimDetectResult::Unsupported;
         }
         if b[0] != 0xFF {
-            // Stop once out of marker sync (corrupt or already inside scan data)
-            break;
+            // Out of marker sync (corrupt or unexpected data before SOS/EOI).
+            return SlimDetectResult::Unsupported;
         }
         let mut found_marker = false;
         for _ in 0..MAX_JPEG_FILL_BYTES {
             if pos >= file_len || !read_exact_ra(read_at, pos, &mut b) {
-                return SlimDetectResult::NoneParsed;
+                return SlimDetectResult::Unsupported;
             }
             pos += 1;
             if b[0] != 0xFF {
@@ -240,30 +272,37 @@ where
             }
         }
         if !found_marker {
-            break;
+            return SlimDetectResult::Unsupported;
         }
         let marker = b[0];
         if marker == 0xDA || marker == 0xD9 {
-            // SOS or EOI: metadata ends here
-            break;
+            // SOS or EOI: metadata ends cleanly.
+            return SlimDetectResult::NoneParsed;
+        }
+        if marker == 0x00 {
+            // Stuffed 0xFF 0x00 byte outside entropy scan = out-of-sync/corrupt.
+            return SlimDetectResult::Unsupported;
         }
         if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
             continue;
         }
         if pos + 2 > file_len || !read_exact_ra(read_at, pos, &mut header_buf[..2]) {
-            break;
+            return SlimDetectResult::Unsupported;
         }
         let seg_len = u16::from_be_bytes([header_buf[0], header_buf[1]]) as u64;
-        if seg_len < 2 || pos + seg_len > file_len {
-            break;
+        let Some(seg_end) = pos.checked_add(seg_len) else {
+            return SlimDetectResult::Unsupported;
+        };
+        if seg_len < 2 || seg_end > file_len {
+            return SlimDetectResult::Unsupported;
         }
         if marker == 0xE1 && seg_len > 8 && seg_len <= (MAX_EXIF_PAYLOAD_BYTES + 2) as u64 {
             let payload_len = (seg_len - 2) as usize;
             let mut payload = vec![0u8; payload_len];
-            if read_exact_ra(read_at, pos + 2, &mut payload)
-                && payload.len() > 6
-                && &payload[0..6] == b"Exif\0\0"
-            {
+            if !read_exact_ra(read_at, pos + 2, &mut payload) {
+                return SlimDetectResult::Unsupported;
+            }
+            if payload.len() > 6 && &payload[0..6] == b"Exif\0\0" {
                 if let Some(sha1) = extract_slim_sha1_from_tiff(&payload[6..]) {
                     return SlimDetectResult::Found(sha1);
                 }
@@ -271,19 +310,19 @@ where
         } else if marker == 0xFE && seg_len > 2 && seg_len <= (64 * 1024) as u64 {
             let payload_len = (seg_len - 2) as usize;
             let mut payload = vec![0u8; payload_len];
-            if read_exact_ra(read_at, pos + 2, &mut payload) {
-                let comment = String::from_utf8_lossy(&payload);
-                if let Some(sha1) = parse_xiaomi_slim_sha1(&comment) {
-                    return SlimDetectResult::Found(sha1);
-                }
+            if !read_exact_ra(read_at, pos + 2, &mut payload) {
+                return SlimDetectResult::Unsupported;
+            }
+            let comment = String::from_utf8_lossy(&payload);
+            // JPEG COM segments require explicit non-empty `"ext"` + `"sha1"` to prevent false matches.
+            if let Some(sha1) = parse_xiaomi_slim_sha1_with_mode(&comment, true) {
+                return SlimDetectResult::Found(sha1);
             }
         }
-        pos = match pos.checked_add(seg_len) {
-            Some(v) => v,
-            None => break,
-        };
+        pos = seg_end;
     }
-    SlimDetectResult::NoneParsed
+    // Exhausted MAX_CONTAINER_CHUNKS without reaching SOS/EOI -> allow fallback.
+    SlimDetectResult::Unsupported
 }
 
 fn scan_png_exif<F>(file_len: u64, read_at: &F) -> SlimDetectResult
@@ -292,43 +331,57 @@ where
 {
     let mut pos: u64 = 8;
     let mut hdr = [0u8; 8];
+    let mut saw_chunk = false;
 
     for _ in 0..MAX_CONTAINER_CHUNKS {
+        if pos == file_len {
+            return if saw_chunk {
+                SlimDetectResult::NoneParsed
+            } else {
+                SlimDetectResult::Unsupported
+            };
+        }
         if pos + 12 > file_len || !read_exact_ra(read_at, pos, &mut hdr) {
-            break;
+            return SlimDetectResult::Unsupported;
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let chunk_type = &hdr[4..8];
         let payload_start = pos + 8;
         let Some(payload_end) = payload_start.checked_add(len) else {
-            break;
+            return SlimDetectResult::Unsupported;
         };
-        if payload_end > file_len {
-            break;
+        let Some(next_pos) = payload_end.checked_add(4) else {
+            return SlimDetectResult::Unsupported;
+        };
+        if next_pos > file_len {
+            return SlimDetectResult::Unsupported;
         }
-        if chunk_type == b"eXIf" && len <= MAX_EXIF_PAYLOAD_BYTES as u64 {
+        saw_chunk = true;
+        if chunk_type == b"eXIf" {
+            if len > MAX_EXIF_PAYLOAD_BYTES as u64 {
+                return SlimDetectResult::Unsupported;
+            }
             let mut payload = vec![0u8; len as usize];
-            if read_exact_ra(read_at, payload_start, &mut payload) {
-                let tiff = if payload.len() > 6 && &payload[0..6] == b"Exif\0\0" {
-                    &payload[6..]
-                } else {
-                    &payload[..]
-                };
-                if let Some(sha1) = extract_slim_sha1_from_tiff(tiff) {
-                    return SlimDetectResult::Found(sha1);
-                }
+            if !read_exact_ra(read_at, payload_start, &mut payload) {
+                return SlimDetectResult::Unsupported;
+            }
+            let tiff = if payload.len() > 6 && &payload[0..6] == b"Exif\0\0" {
+                &payload[6..]
+            } else {
+                &payload[..]
+            };
+            if let Some(sha1) = extract_slim_sha1_from_tiff(tiff) {
+                return SlimDetectResult::Found(sha1);
             }
         }
         if chunk_type == b"IEND" {
-            break;
+            return SlimDetectResult::NoneParsed;
         }
         // Intentionally continue past `IDAT`: PNG `eXIf` is valid after `IDAT`!
-        pos = match payload_end.checked_add(4) {
-            Some(v) => v,
-            None => break,
-        };
+        pos = next_pos;
     }
-    SlimDetectResult::NoneParsed
+    // Exhausted MAX_CONTAINER_CHUNKS without reaching IEND or exact EOF -> allow fallback.
+    SlimDetectResult::Unsupported
 }
 
 fn scan_webp_exif<F>(file_len: u64, read_at: &F) -> SlimDetectResult
@@ -337,40 +390,60 @@ where
 {
     let mut pos: u64 = 12;
     let mut hdr = [0u8; 8];
+    let mut saw_chunk = false;
 
     for _ in 0..MAX_CONTAINER_CHUNKS {
+        if pos == file_len {
+            return if saw_chunk {
+                SlimDetectResult::NoneParsed
+            } else {
+                SlimDetectResult::Unsupported
+            };
+        }
         if pos + 8 > file_len || !read_exact_ra(read_at, pos, &mut hdr) {
-            break;
+            return SlimDetectResult::Unsupported;
         }
         let chunk_id = &hdr[0..4];
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
         let payload_start = pos + 8;
         let Some(payload_end) = payload_start.checked_add(len) else {
-            break;
+            return SlimDetectResult::Unsupported;
         };
         if payload_end > file_len {
-            break;
+            return SlimDetectResult::Unsupported;
         }
-        if chunk_id == b"EXIF" && len <= MAX_EXIF_PAYLOAD_BYTES as u64 {
+        saw_chunk = true;
+        if chunk_id == b"EXIF" {
+            if len > MAX_EXIF_PAYLOAD_BYTES as u64 {
+                return SlimDetectResult::Unsupported;
+            }
             let mut payload = vec![0u8; len as usize];
-            if read_exact_ra(read_at, payload_start, &mut payload) {
-                let tiff = if payload.len() > 6 && &payload[0..6] == b"Exif\0\0" {
-                    &payload[6..]
-                } else {
-                    &payload[..]
-                };
-                if let Some(sha1) = extract_slim_sha1_from_tiff(tiff) {
-                    return SlimDetectResult::Found(sha1);
-                }
+            if !read_exact_ra(read_at, payload_start, &mut payload) {
+                return SlimDetectResult::Unsupported;
+            }
+            let tiff = if payload.len() > 6 && &payload[0..6] == b"Exif\0\0" {
+                &payload[6..]
+            } else {
+                &payload[..]
+            };
+            if let Some(sha1) = extract_slim_sha1_from_tiff(tiff) {
+                return SlimDetectResult::Found(sha1);
             }
         }
         let pad = len & 1;
-        pos = match payload_end.checked_add(pad) {
-            Some(v) => v,
-            None => break,
+        let Some(next_pos) = payload_end.checked_add(pad) else {
+            return SlimDetectResult::Unsupported;
         };
+        if next_pos > file_len {
+            if payload_end == file_len {
+                return SlimDetectResult::NoneParsed;
+            }
+            return SlimDetectResult::Unsupported;
+        }
+        pos = next_pos;
     }
-    SlimDetectResult::NoneParsed
+    // Exhausted MAX_CONTAINER_CHUNKS without reaching exact EOF -> allow fallback.
+    SlimDetectResult::Unsupported
 }
 
 /// Scans ISO Base Media File Format (`ftyp`) containers:
@@ -425,10 +498,8 @@ where
             if let Some(sha1) = scan_mp4_moov_for_micloud_sha1(payload_start, box_end, read_at) {
                 return SlimDetectResult::Found(sha1);
             }
-        } else if &box_type == b"meta" || &box_type == b"udta" {
-            if &box_type == b"meta" {
-                saw_meta_box = true;
-            }
+        } else if &box_type == b"meta" {
+            saw_meta_box = true;
             let to_read = payload_len.min(MAX_MP4_META_SCAN_BYTES as u64) as usize;
             if to_read > 0 {
                 let mut buf = vec![0u8; to_read];
@@ -436,6 +507,19 @@ where
                     if let Some(sha1) = extract_micloud_sha1_from_bytes(&buf) {
                         return SlimDetectResult::Found(sha1);
                     }
+                    if let Some(sha1) = scan_embedded_exif_in_bytes(&buf) {
+                        return SlimDetectResult::Found(sha1);
+                    }
+                }
+            }
+        } else if &box_type == b"udta" {
+            if let Some(sha1) = scan_mp4_udta_for_micloud_sha1(payload_start, box_end, read_at) {
+                return SlimDetectResult::Found(sha1);
+            }
+            let to_read = payload_len.min(MAX_MP4_META_SCAN_BYTES as u64) as usize;
+            if to_read > 0 {
+                let mut buf = vec![0u8; to_read];
+                if read_exact_ra(read_at, payload_start, &mut buf) {
                     if let Some(sha1) = scan_embedded_exif_in_bytes(&buf) {
                         return SlimDetectResult::Found(sha1);
                     }
@@ -502,7 +586,67 @@ where
         let payload_start = pos + header_size;
         let payload_len = box_end.saturating_sub(payload_start);
 
-        if &box_type == b"udta" || &box_type == b"meta" {
+        if &box_type == b"meta" {
+            let to_read = payload_len.min(MAX_MP4_META_SCAN_BYTES as u64) as usize;
+            if to_read > 0 {
+                let mut buf = vec![0u8; to_read];
+                if read_exact_ra(read_at, payload_start, &mut buf) {
+                    if let Some(sha1) = extract_micloud_sha1_from_bytes(&buf) {
+                        return Some(sha1);
+                    }
+                }
+            }
+        } else if &box_type == b"udta" {
+            if let Some(sha1) = scan_mp4_udta_for_micloud_sha1(payload_start, box_end, read_at) {
+                return Some(sha1);
+            }
+        }
+        pos = box_end;
+    }
+    None
+}
+
+/// Scans an MP4 `udta` container box: first walks structured child `meta` boxes (supporting
+/// `moov -> udta -> meta` and top-level `udta -> meta` even when earlier child boxes exist),
+/// then falls back to scanning the `udta` raw payload directly.
+fn scan_mp4_udta_for_micloud_sha1<F>(start: u64, end: u64, read_at: &F) -> Option<String>
+where
+    F: Fn(u64, &mut [u8]) -> io::Result<usize>,
+{
+    let mut pos = start;
+    let mut hdr = [0u8; 16];
+    for _ in 0..MAX_CONTAINER_CHUNKS {
+        if pos + 8 > end || !read_exact_ra(read_at, pos, &mut hdr[..8]) {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_size) = if size32 == 1 {
+            if pos + 16 > end || !read_exact_ra(read_at, pos + 8, &mut hdr[8..16]) {
+                break;
+            }
+            let s64 = u64::from_be_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ]);
+            if s64 < 16 {
+                break;
+            }
+            (s64, 16u64)
+        } else if size32 == 0 {
+            (end - pos, 8u64)
+        } else if size32 < 8 {
+            break;
+        } else {
+            (size32, 8u64)
+        };
+        let box_end = match pos.checked_add(box_size) {
+            Some(e) if e <= end => e,
+            _ => break,
+        };
+        let payload_start = pos + header_size;
+        let payload_len = box_end.saturating_sub(payload_start);
+
+        if &box_type == b"meta" {
             let to_read = payload_len.min(MAX_MP4_META_SCAN_BYTES as u64) as usize;
             if to_read > 0 {
                 let mut buf = vec![0u8; to_read];
@@ -515,12 +659,24 @@ where
         }
         pos = box_end;
     }
+
+    let raw_len = end.saturating_sub(start).min(MAX_MP4_META_SCAN_BYTES as u64) as usize;
+    if raw_len > 0 {
+        let mut buf = vec![0u8; raw_len];
+        if read_exact_ra(read_at, start, &mut buf) {
+            if let Some(sha1) = extract_micloud_sha1_from_bytes(&buf) {
+                return Some(sha1);
+            }
+        }
+    }
     None
 }
 
+const MICLOUD_MP4_KEYS: &[&[u8]] = &[b"com.xiaomi.micloud.sha1", b"MiCloudSHA1"];
+
 /// Parses a structured QuickTime `keys` box (`[4 size]["keys"][4 ver/flags][4 entry_count][entries...]`).
 /// Returns `(has_valid_keys_box, matched_1_based_index)` so callers never fall through to an unscoped
-/// `ilst` scan when a valid structured `keys` table exists without `MiCloudSHA1`.
+/// `ilst` scan when a valid structured `keys` table exists without any Xiaomi MiCloud SHA-1 key.
 fn find_quicktime_key_index(buf: &[u8], target_key: &[u8]) -> (bool, Option<u32>) {
     let mut found_valid_keys_box = false;
     let mut search = 0usize;
@@ -561,7 +717,10 @@ fn find_quicktime_key_index(buf: &[u8], target_key: &[u8]) -> (bool, Option<u32>
                                 break;
                             }
                             // Entry layout: [4 key_size][4 namespace (e.g. "mdta")][key_name...]
-                            let key_name = &buf[cur + 8..next_cur];
+                            let mut key_name = &buf[cur + 8..next_cur];
+                            while let Some(stripped) = key_name.strip_suffix(b"\0") {
+                                key_name = stripped;
+                            }
                             let is_reverse_dns_match = key_name.len() > target_key.len()
                                 && key_name.ends_with(target_key)
                                 && key_name[key_name.len() - target_key.len() - 1] == b'.';
@@ -579,29 +738,22 @@ fn find_quicktime_key_index(buf: &[u8], target_key: &[u8]) -> (bool, Option<u32>
     (found_valid_keys_box, None)
 }
 
-/// Extracts Xiaomi's `MiCloudSHA1` metadata value from MP4 `udta`/`meta` bytes.
-/// Handles structured QuickTime `keys` + `ilst` (binding key index -> matching `ilst` item atom -> `data`),
-/// inline `MiCloudSHA1` + 40-char hex SHA-1, and flat `ilst` `data` fallback when no structured `keys` box exists.
-pub fn extract_micloud_sha1_from_bytes(buf: &[u8]) -> Option<String> {
-    const NEEDLE: &[u8] = b"MiCloudSHA1";
-    let key_pos = find_subslice(buf, NEEDLE)?;
-
-    // 1. Structured QuickTime `meta` (`keys` index -> matching `ilst` item box -> `data` atom).
-    if let Some(ilst_pos) = find_subslice(buf, b"ilst") {
-        let ilst_limit = ilst_pos.saturating_add(64 * 1024).min(buf.len());
-        let (has_valid_keys_box, matched_key_idx) = find_quicktime_key_index(buf, NEEDLE);
-        if let Some(wanted_idx) = matched_key_idx {
-            if ilst_pos >= 4 {
-                let ilst_size = u32::from_be_bytes([
-                    buf[ilst_pos - 4],
-                    buf[ilst_pos - 3],
-                    buf[ilst_pos - 2],
-                    buf[ilst_pos - 1],
-                ]) as usize;
+fn scan_structured_ilst_for_key_index(buf: &[u8], wanted_idx: u32) -> Option<String> {
+    let mut search = 0usize;
+    while let Some(rel) = find_subslice(&buf[search..], b"ilst") {
+        let ilst_pos = search + rel;
+        if ilst_pos >= 4 {
+            let ilst_size = u32::from_be_bytes([
+                buf[ilst_pos - 4],
+                buf[ilst_pos - 3],
+                buf[ilst_pos - 2],
+                buf[ilst_pos - 1],
+            ]) as usize;
+            if ilst_size >= 8 {
                 let ilst_end = (ilst_pos - 4)
                     .checked_add(ilst_size)
-                    .map(|e| e.min(ilst_limit))
-                    .unwrap_or(ilst_limit);
+                    .map(|e| e.min(buf.len()))
+                    .unwrap_or(buf.len());
                 let mut cur = ilst_pos + 4;
                 let mut walked = 0usize;
                 while cur + 8 <= ilst_end && walked < 4096 {
@@ -625,28 +777,73 @@ pub fn extract_micloud_sha1_from_bytes(buf: &[u8]) -> Option<String> {
                         break;
                     }
                     if item_key_idx == wanted_idx {
-                        return scan_ilst_data_atoms(&buf[cur + 8..item_end]);
+                        if let Some(sha1) = scan_ilst_data_atoms(&buf[cur + 8..item_end]) {
+                            return Some(sha1);
+                        }
                     }
                     cur = item_end;
                 }
-                return None;
             }
         }
-        // If a valid structured QuickTime `keys` box existed without a matching `MiCloudSHA1` key,
-        // NEVER fall through to unscoped `ilst` data scanning (could bind an unrelated 40-hex tag).
+        search = ilst_pos + 4;
+    }
+    None
+}
+
+/// Extracts Xiaomi's `com.xiaomi.micloud.sha1` or `MiCloudSHA1` metadata value from MP4 `udta`/`meta` bytes.
+/// Handles structured QuickTime `keys` + `ilst` (binding key index -> matching `ilst` item atom -> `data`),
+/// inline key + 40-char hex SHA-1, and flat `ilst` `data` fallback when no structured `keys` box exists.
+pub fn extract_micloud_sha1_from_bytes(buf: &[u8]) -> Option<String> {
+    let (matched_key, key_pos) = MICLOUD_MP4_KEYS
+        .iter()
+        .find_map(|&needle| find_subslice(buf, needle).map(|pos| (needle, pos)))?;
+
+    // Check structured QuickTime `keys` box across all candidate keys first.
+    let mut has_valid_keys_box = false;
+    let mut matched_indices: Vec<u32> = Vec::new();
+    for &candidate in MICLOUD_MP4_KEYS {
+        let (valid_keys_box, idx_opt) = find_quicktime_key_index(buf, candidate);
+        if valid_keys_box {
+            has_valid_keys_box = true;
+        }
+        if let Some(idx) = idx_opt {
+            if !matched_indices.contains(&idx) {
+                matched_indices.push(idx);
+            }
+        }
+    }
+
+    // 1. Structured QuickTime `meta` (`keys` index -> matching `ilst` item box -> `data` atom).
+    if let Some(ilst_pos) = find_subslice(buf, b"ilst") {
         if has_valid_keys_box {
+            // If a valid structured QuickTime `keys` box existed without any matching candidate key,
+            // NEVER fall through to unscoped `ilst` data scanning (could bind an unrelated 40-hex tag).
+            if matched_indices.is_empty() {
+                return None;
+            }
+            for wanted_idx in matched_indices {
+                if let Some(sha1) = scan_structured_ilst_for_key_index(buf, wanted_idx) {
+                    return Some(sha1);
+                }
+            }
             return None;
         }
 
         // 2. Fallback for unstructured/single-entry `ilst` layouts where `keys` wasn't a full QuickTime box.
+        let ilst_limit = ilst_pos.saturating_add(64 * 1024).min(buf.len());
         let ilst_slice = &buf[ilst_pos..ilst_limit];
         if let Some(sha1) = scan_ilst_data_atoms(ilst_slice) {
             return Some(sha1);
         }
     }
 
-    // 3. Inline nearby bytes immediately after `MiCloudSHA1` (key=value or key\0value)
-    let after = &buf[key_pos + NEEDLE.len()..];
+    // If a valid structured `keys` box exists without a matching `ilst` binding, do not guess inline bytes.
+    if has_valid_keys_box {
+        return None;
+    }
+
+    // 3. Inline nearby bytes immediately after the matched key (key=value or key\0value).
+    let after = &buf[key_pos + matched_key.len()..];
     let near_end = after.len().min(256);
     if let Some(sha1) = find_40_hex_sha1_in_bytes(&after[..near_end]) {
         return Some(sha1);
@@ -1267,5 +1464,323 @@ mod tests {
         corrupt.extend_from_slice(b"data00000000");
         corrupt.extend_from_slice(right_sha.as_bytes());
         assert_eq!(extract_micloud_sha1_from_bytes(&corrupt), None);
+    }
+
+    fn build_tiff_with_typed_comment(comment_bytes: &[u8], field_type: u16, le: bool) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        let put_u16 = |v: &mut Vec<u8>, x: u16| {
+            if le {
+                v.extend_from_slice(&x.to_le_bytes());
+            } else {
+                v.extend_from_slice(&x.to_be_bytes());
+            }
+        };
+        let put_u32 = |v: &mut Vec<u8>, x: u32| {
+            if le {
+                v.extend_from_slice(&x.to_le_bytes());
+            } else {
+                v.extend_from_slice(&x.to_be_bytes());
+            }
+        };
+
+        tiff.extend_from_slice(if le { b"II" } else { b"MM" });
+        put_u16(&mut tiff, 42);
+        put_u32(&mut tiff, 8); // IFD0 offset
+        // IFD0: 1 entry (ExifIFDPointer -> 26)
+        put_u16(&mut tiff, 1);
+        put_u16(&mut tiff, TAG_EXIF_IFD_POINTER);
+        put_u16(&mut tiff, 4); // LONG
+        put_u32(&mut tiff, 1);
+        put_u32(&mut tiff, 26);
+        put_u32(&mut tiff, 0);
+        // ExifIFD at 26: 1 entry (UserComment -> 44)
+        put_u16(&mut tiff, 1);
+        put_u16(&mut tiff, TAG_USER_COMMENT);
+        put_u16(&mut tiff, field_type);
+        put_u32(&mut tiff, comment_bytes.len() as u32);
+        put_u32(&mut tiff, 44);
+        put_u32(&mut tiff, 0);
+        tiff.extend_from_slice(comment_bytes);
+        tiff
+    }
+
+    fn wrap_tiff_in_jpeg(tiff: &[u8]) -> Vec<u8> {
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(tiff);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn accepts_xiaomi_sha1_only_json_in_tiff_exif_type7_and_type2_le_be_and_optional_ext() {
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let sha_upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+
+        // 1. type=7 (UNDEFINED): ASCII\0\0\0{"sha1":"<40-hex>"} (no "ext"!)
+        let comment_t7 = format!("ASCII\0\0\0{{\"sha1\":\"{sha}\"}}");
+        let jpeg_t7 = wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(comment_t7.as_bytes(), 7, true));
+        assert_eq!(detect_slim_sha1_slice(&jpeg_t7), SlimDetectResult::Found(sha.to_string()));
+
+        // 2. type=2 (ASCII): raw NUL-terminated JSON without 8-byte prefix (LE "II" and BE "MM")
+        let comment_t2 = format!("{{\"sha1\":\"{sha}\",\"ext\":\"jpg\"}}\0");
+        let jpeg_t2_le = wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(comment_t2.as_bytes(), 2, true));
+        let jpeg_t2_be = wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(comment_t2.as_bytes(), 2, false));
+        assert_eq!(detect_slim_sha1_slice(&jpeg_t2_le), SlimDetectResult::Found(sha.to_string()));
+        assert_eq!(detect_slim_sha1_slice(&jpeg_t2_be), SlimDetectResult::Found(sha.to_string()));
+
+        // type=2 (ASCII) without "ext" in both LE and BE
+        let comment_t2_no_ext = format!("{{\"sha1\":\"{sha_upper}\"}}\0");
+        let jpeg_t2_no_ext_le =
+            wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(comment_t2_no_ext.as_bytes(), 2, true));
+        let jpeg_t2_no_ext_be =
+            wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(comment_t2_no_ext.as_bytes(), 2, false));
+        assert_eq!(detect_slim_sha1_slice(&jpeg_t2_no_ext_le), SlimDetectResult::Found(sha.to_string()));
+        assert_eq!(detect_slim_sha1_slice(&jpeg_t2_no_ext_be), SlimDetectResult::Found(sha.to_string()));
+
+        // 3. Mixed-case ext ("HEIC") and empty / null ext
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"ext":"HEIC","sha1":"{sha_upper}"}}"#)).as_deref(),
+            Some(sha)
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":""}}"#)).as_deref(),
+            Some(sha)
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":null}}"#)).as_deref(),
+            Some(sha)
+        );
+    }
+
+    #[test]
+    fn rejects_bare_sha1_extra_keys_invalid_ext_and_sha1_only_in_jpeg_com() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        // Bare 40-hex string MUST be rejected
+        assert_eq!(parse_xiaomi_slim_sha1(sha), None);
+        assert_eq!(parse_xiaomi_slim_sha1(&format!("ASCII\0\0\0{sha}")), None);
+
+        // Extra keys MUST be rejected
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"app":"other","sha1":"{sha}"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"app":"other","sha1":"{sha}","ext":"jpg"}}"#)),
+            None
+        );
+
+        // Invalid ext values MUST be rejected
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":"../jpg"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":"a\\b"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":"a b"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(r#"{{"sha1":"{sha}","ext":123}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xiaomi_slim_sha1(&format!(
+                r#"{{"sha1":"{sha}","ext":"12345678901234567"}}"#
+            )),
+            None
+        );
+
+        // JPEG COM (0xFE) with {"sha1":"..."} (no "ext") MUST return NoneParsed (not Found!)
+        let sha_only_json = format!(r#"{{"sha1":"{sha}"}}"#);
+        let mut jpeg_com_no_ext = vec![0xFF, 0xD8, 0xFF, 0xFE];
+        jpeg_com_no_ext.extend_from_slice(&((sha_only_json.len() + 2) as u16).to_be_bytes());
+        jpeg_com_no_ext.extend_from_slice(sha_only_json.as_bytes());
+        jpeg_com_no_ext.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(
+            detect_slim_sha1_slice(&jpeg_com_no_ext),
+            SlimDetectResult::NoneParsed
+        );
+
+        // Whereas TIFF EXIF UserComment (0x9286) with the exact same {"sha1":"..."} MUST return Found
+        let jpeg_exif_no_ext =
+            wrap_tiff_in_jpeg(&build_tiff_with_typed_comment(sha_only_json.as_bytes(), 2, true));
+        assert_eq!(
+            detect_slim_sha1_slice(&jpeg_exif_no_ext),
+            SlimDetectResult::Found(sha.to_string())
+        );
+    }
+
+    fn build_mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_quicktime_meta_payload(keys: &[&[u8]], items: &[(u32, &str)]) -> Vec<u8> {
+        let mut keys_entries = Vec::new();
+        for key in keys {
+            keys_entries.extend_from_slice(&((8 + key.len()) as u32).to_be_bytes());
+            keys_entries.extend_from_slice(b"mdta");
+            keys_entries.extend_from_slice(key);
+        }
+        let mut keys_payload = Vec::new();
+        keys_payload.extend_from_slice(&0u32.to_be_bytes()); // ver/flags
+        keys_payload.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+        keys_payload.extend_from_slice(&keys_entries);
+        let keys_box = build_mp4_box(b"keys", &keys_payload);
+
+        let mut ilst_payload = Vec::new();
+        for &(idx, val) in items {
+            let mut data_payload = Vec::new();
+            data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8
+            data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+            data_payload.extend_from_slice(val.as_bytes());
+            let data_box = build_mp4_box(b"data", &data_payload);
+
+            ilst_payload.extend_from_slice(&((8 + data_box.len()) as u32).to_be_bytes());
+            ilst_payload.extend_from_slice(&idx.to_be_bytes());
+            ilst_payload.extend_from_slice(&data_box);
+        }
+        let ilst_box = build_mp4_box(b"ilst", &ilst_payload);
+
+        let mut meta_payload = Vec::new();
+        meta_payload.extend_from_slice(&0u32.to_be_bytes()); // FullBox ver/flags
+        meta_payload.extend_from_slice(&keys_box);
+        meta_payload.extend_from_slice(&ilst_box);
+        meta_payload
+    }
+
+    #[test]
+    fn detects_hyperos_xiaomi15pro_7key_com_xiaomi_micloud_sha1_and_nested_udta_meta() {
+        let decoy_sha = "1111111111111111111111111111111111111111";
+        let real_sha = "9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c";
+        let keys: &[&[u8]] = &[
+            b"com.android.version",
+            b"com.android.capture.fps",
+            b"com.xiaomi.capture_framerate",
+            b"com.xiaomi.normal_video",
+            b"com.xiaomi.hdr",
+            b"com.xiaomi.micloud.sha1", // 1-based entry 6 (Xiaomi 15 Pro layout)
+            b"com.xiaomi.other_tag",
+        ];
+        let items = [
+            (1, "15"),
+            (2, "60"),
+            (3, decoy_sha), // unrelated 40-hex in another key MUST NOT match
+            (4, "1"),
+            (5, "0"),
+            (6, real_sha),
+            (7, "extra"),
+        ];
+        let meta_box = build_mp4_box(b"meta", &build_quicktime_meta_payload(keys, &items));
+
+        // 1. moov -> meta (standard Xiaomi 15 Pro layout)
+        let ftyp = build_mp4_box(b"ftyp", b"isom\0\0\0\0");
+        let moov_meta = build_mp4_box(b"moov", &meta_box);
+        let mut mp4_moov_meta = ftyp.clone();
+        mp4_moov_meta.extend_from_slice(&moov_meta);
+        assert_eq!(
+            detect_slim_sha1_slice(&mp4_moov_meta),
+            SlimDetectResult::Found(real_sha.to_string())
+        );
+
+        // 2. moov -> udta -> meta (nested udta layout)
+        let udta = build_mp4_box(b"udta", &meta_box);
+        let moov_udta = build_mp4_box(b"moov", &udta);
+        let mut mp4_nested = ftyp.clone();
+        mp4_nested.extend_from_slice(&moov_udta);
+        assert_eq!(
+            detect_slim_sha1_slice(&mp4_nested),
+            SlimDetectResult::Found(real_sha.to_string())
+        );
+
+        // 3. Top-level meta box
+        let mut mp4_top_meta = ftyp.clone();
+        mp4_top_meta.extend_from_slice(&meta_box);
+        assert_eq!(
+            detect_slim_sha1_slice(&mp4_top_meta),
+            SlimDetectResult::Found(real_sha.to_string())
+        );
+
+        // 4. Structured keys box WITHOUT any MiCloud key MUST return None even if another item's
+        //    value mentions "com.xiaomi.micloud.sha1" and item 1 holds a 40-hex hash!
+        let non_mi_keys: &[&[u8]] = &[b"com.other.hash", b"com.other.note"];
+        let non_mi_items = [(1, decoy_sha), (2, "mention com.xiaomi.micloud.sha1 here")];
+        let non_mi_meta = build_quicktime_meta_payload(non_mi_keys, &non_mi_items);
+        assert_eq!(extract_micloud_sha1_from_bytes(&non_mi_meta), None);
+    }
+
+    #[test]
+    fn truncated_or_corrupt_jpeg_png_webp_returns_unsupported_for_fallback() {
+        // Truncated JPEG (APP1 segment length exceeds file length) -> Unsupported
+        let truncated_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x80, b'E', b'x', b'i', b'f', 0x00, 0x00,
+        ];
+        assert_eq!(
+            detect_slim_sha1_slice(&truncated_jpeg),
+            SlimDetectResult::Unsupported
+        );
+
+        // Out-of-sync JPEG marker before SOS/EOI -> Unsupported
+        let corrupt_jpeg = vec![
+            0xFF, 0xD8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            detect_slim_sha1_slice(&corrupt_jpeg),
+            SlimDetectResult::Unsupported
+        );
+
+        // Truncated PNG (chunk length exceeds file length, no IEND) -> Unsupported
+        let mut truncated_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        truncated_png.extend_from_slice(&500u32.to_be_bytes());
+        truncated_png.extend_from_slice(b"IDAT");
+        truncated_png.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            detect_slim_sha1_slice(&truncated_png),
+            SlimDetectResult::Unsupported
+        );
+
+        // Clean normal PNG with IEND -> NoneParsed
+        let mut clean_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        clean_png.extend_from_slice(&0u32.to_be_bytes());
+        clean_png.extend_from_slice(b"IEND");
+        clean_png.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            detect_slim_sha1_slice(&clean_png),
+            SlimDetectResult::NoneParsed
+        );
+
+        // Truncated WebP -> Unsupported
+        let mut truncated_webp = b"RIFF".to_vec();
+        truncated_webp.extend_from_slice(&100u32.to_le_bytes());
+        truncated_webp.extend_from_slice(b"WEBP");
+        truncated_webp.extend_from_slice(b"VP8 ");
+        truncated_webp.extend_from_slice(&90u32.to_le_bytes());
+        truncated_webp.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            detect_slim_sha1_slice(&truncated_webp),
+            SlimDetectResult::Unsupported
+        );
+
+        // Clean normal WebP -> NoneParsed
+        let mut clean_webp = b"RIFF".to_vec();
+        clean_webp.extend_from_slice(&16u32.to_le_bytes());
+        clean_webp.extend_from_slice(b"WEBP");
+        clean_webp.extend_from_slice(b"VP8 ");
+        clean_webp.extend_from_slice(&4u32.to_le_bytes());
+        clean_webp.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            detect_slim_sha1_slice(&clean_webp),
+            SlimDetectResult::NoneParsed
+        );
     }
 }

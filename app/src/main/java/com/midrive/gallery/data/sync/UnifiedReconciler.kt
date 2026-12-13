@@ -46,6 +46,8 @@ object ReconcilerEngine {
     private const val HOUR_MS = 3_600_000L
     internal const val HEURISTIC_THUMB_MAX_PHOTO_BYTES = 4L * 1024L * 1024L
     internal const val HEURISTIC_THUMB_MAX_VIDEO_BYTES = 32L * 1024L * 1024L
+    internal const val BOTH_ABSORB_MAX_PHOTO_BYTES = 1_048_576L
+    internal const val BOTH_ABSORB_MAX_VIDEO_BYTES = 16L * 1024L * 1024L
 
     fun shouldTriggerEmptyCloudCircuitBreaker(
         previousCloudCount: Int,
@@ -61,6 +63,23 @@ object ReconcilerEngine {
         val stemLower: String,
         val bucketLower: String,
     )
+
+    private sealed class HeuristicMatchTarget {
+        data class CloudOnlySha1(val sha1: String) : HeuristicMatchTarget()
+        data class UnhashedCloudOnly(val cloudFileId: String) : HeuristicMatchTarget()
+        data object AbsorbedByBoth : HeuristicMatchTarget()
+    }
+
+    internal fun canonicalBucketKey(bucketName: String): String = when (val lower = bucketName.trim().lowercase()) {
+        "camera", "相机" -> "camera"
+        "screenshots", "snapshot", "截屏" -> "screenshots"
+        "screenrecorder", "录屏", "屏幕录制" -> "screenrecorder"
+        "creative", "创意" -> "creative"
+        "weixin", "wechat", "微信" -> "weixin"
+        "weibo", "微博" -> "weibo"
+        "download", "下载" -> "download"
+        else -> lower
+    }
 
     internal fun fileNameStemLower(fileName: String): String {
         val trimmed = fileName.trim().lowercase()
@@ -94,6 +113,21 @@ object ReconcilerEngine {
             lower == "相机" ||
             lower == "截屏" ||
             lower == "录屏" ||
+            lower == "屏幕录制" ||
+            lower == "创意" ||
+            lower.startsWith("album_")
+    }
+
+    internal fun isXiaomiOriginStockOrServerBucket(bucketName: String): Boolean {
+        val lower = bucketName.trim().lowercase()
+        return lower == "camera" ||
+            lower == "screenshots" ||
+            lower == "snapshot" ||
+            lower == "screenrecorder" ||
+            lower == "相机" ||
+            lower == "截屏" ||
+            lower == "录屏" ||
+            lower == "屏幕录制" ||
             lower.startsWith("album_")
     }
 
@@ -101,6 +135,21 @@ object ReconcilerEngine {
         localSizeBytes > 0L &&
             localSizeBytes < cloudSizeBytes &&
             localSizeBytes * 100L <= cloudSizeBytes * 85L
+
+    internal fun isStrictBothAbsorbSizeCompatible(
+        isPhoto: Boolean,
+        localSizeBytes: Long,
+        cloudSizeBytes: Long,
+    ): Boolean {
+        if (localSizeBytes <= 0L || localSizeBytes >= cloudSizeBytes) return false
+        return if (isPhoto) {
+            localSizeBytes <= BOTH_ABSORB_MAX_PHOTO_BYTES &&
+                localSizeBytes * 100L <= cloudSizeBytes * 25L
+        } else {
+            localSizeBytes <= BOTH_ABSORB_MAX_VIDEO_BYTES &&
+                localSizeBytes * 100L <= cloudSizeBytes * 35L
+        }
+    }
 
     internal fun isCompatibleTimestamp(localTakenMs: Long, cloudTakenMs: Long): Boolean {
         val diff = abs(localTakenMs - cloudTakenMs)
@@ -137,10 +186,13 @@ object ReconcilerEngine {
 
         for (local in activeLocals) {
             val sha1 = normalizeSha1(local.sha1)
-            if (sha1 == null) {
+            if (local.isSlimThumbnail) {
+                if (sha1 != null) {
+                    slimLocalsBySha1.getOrPut(sha1) { mutableListOf() }.add(local)
+                }
+                // Confirmed slim thumbnails with null/blank sha1 MUST NEVER fall into unhashedLocals / LOCAL_ONLY.
+            } else if (sha1 == null) {
                 unhashedLocals.add(local)
-            } else if (local.isSlimThumbnail) {
-                slimLocalsBySha1.getOrPut(sha1) { mutableListOf() }.add(local)
             } else {
                 val key = StrongKey(sha1, local.sizeBytes)
                 localByKey.getOrPut(key) { mutableListOf() }.add(local)
@@ -160,13 +212,20 @@ object ReconcilerEngine {
             }
         }
 
-        // P0-3 hardened heuristic: ONLY active in Xiaomi Cloud Gallery mode (disabled in Drive mode).
+        // P0-3 + P0-4 hardened heuristic: ONLY active in Xiaomi Cloud Gallery mode (disabled in Drive mode).
         // Attaches stock Xiaomi Gallery auto-downloaded EXIF-less official thumbnails onto their largest
-        // CLOUD_ONLY original using conservative caps (4 MiB photo / 32 MiB video), matching extension
-        // families (never pairs RAW .dng with .jpg), and stock-album-only cross-bucket fallback.
+        // CLOUD_ONLY original (hashed or unhashed) using conservative caps (4 MiB photo / 32 MiB video),
+        // matching extension families (never pairs RAW .dng with .jpg), canonical bilingual bucket keys
+        // in Tier 1, and stock-album-only cross-bucket fallback in Tier 2.
+        // Also absorbs leftover EXIF-less thumbnails of active BOTH originals (e.g. after downloading to
+        // `MVIMG_xxx (1).jpg` or `云翼本地保留`) so they never pop into LOCAL_ONLY.
         // Strictly NEVER promotes to BOTH and NEVER touches preserved local copies.
-        val cloudOnlyByBucketAndStem = HashMap<ThumbMatchKey, MutableList<Pair<String, CloudMediaEntity>>>()
-        val cloudOnlyByStem = HashMap<String, MutableList<Pair<String, CloudMediaEntity>>>()
+        val cloudOnlyByBucketAndStem = HashMap<ThumbMatchKey, MutableList<Pair<HeuristicMatchTarget, CloudMediaEntity>>>()
+        val cloudOnlyByStem = HashMap<String, MutableList<Pair<HeuristicMatchTarget, CloudMediaEntity>>>()
+        val bothCloudByBucketAndStem = HashMap<ThumbMatchKey, MutableList<Pair<StrongKey, CloudMediaEntity>>>()
+        val bothCloudByStem = HashMap<String, MutableList<Pair<StrongKey, CloudMediaEntity>>>()
+        val slimLocalsByUnhashedCloudId = HashMap<String, MutableList<LocalMediaEntity>>()
+
         if (enableOfficialThumbHeuristic) {
             for ((key, clouds) in cloudByKey) {
                 if (localByKey[key].isNullOrEmpty()) {
@@ -175,13 +234,40 @@ object ReconcilerEngine {
                             val stemLower = fileNameStemLower(cloud.fileName)
                             val tKey = ThumbMatchKey(
                                 stemLower = stemLower,
-                                bucketLower = cloud.bucketName.trim().lowercase(),
+                                bucketLower = canonicalBucketKey(cloud.bucketName),
                             )
-                            val entry = key.sha1 to cloud
+                            val entry: Pair<HeuristicMatchTarget, CloudMediaEntity> =
+                                HeuristicMatchTarget.CloudOnlySha1(key.sha1) to cloud
                             cloudOnlyByBucketAndStem.getOrPut(tKey) { mutableListOf() }.add(entry)
                             cloudOnlyByStem.getOrPut(stemLower) { mutableListOf() }.add(entry)
                         }
                     }
+                } else {
+                    for (cloud in clouds) {
+                        if (cloud.sizeBytes > 0L) {
+                            val stemLower = fileNameStemLower(cloud.fileName)
+                            val tKey = ThumbMatchKey(
+                                stemLower = stemLower,
+                                bucketLower = canonicalBucketKey(cloud.bucketName),
+                            )
+                            val entry = key to cloud
+                            bothCloudByBucketAndStem.getOrPut(tKey) { mutableListOf() }.add(entry)
+                            bothCloudByStem.getOrPut(stemLower) { mutableListOf() }.add(entry)
+                        }
+                    }
+                }
+            }
+            for (cloud in unhashedClouds) {
+                if (cloud.sizeBytes > 0L) {
+                    val stemLower = fileNameStemLower(cloud.fileName)
+                    val tKey = ThumbMatchKey(
+                        stemLower = stemLower,
+                        bucketLower = canonicalBucketKey(cloud.bucketName),
+                    )
+                    val entry: Pair<HeuristicMatchTarget, CloudMediaEntity> =
+                        HeuristicMatchTarget.UnhashedCloudOnly(cloud.cloudFileId) to cloud
+                    cloudOnlyByBucketAndStem.getOrPut(tKey) { mutableListOf() }.add(entry)
+                    cloudOnlyByStem.getOrPut(stemLower) { mutableListOf() }.add(entry)
                 }
             }
             // Prefer the LARGEST cloud original first (e.g. 10 MB original over a 1 MB accidental duplicate).
@@ -189,6 +275,12 @@ object ReconcilerEngine {
                 if (list.size > 1) list.sortByDescending { it.second.sizeBytes }
             }
             cloudOnlyByStem.values.forEach { list ->
+                if (list.size > 1) list.sortByDescending { it.second.sizeBytes }
+            }
+            bothCloudByBucketAndStem.values.forEach { list ->
+                if (list.size > 1) list.sortByDescending { it.second.sizeBytes }
+            }
+            bothCloudByStem.values.forEach { list ->
                 if (list.size > 1) list.sortByDescending { it.second.sizeBytes }
             }
         }
@@ -204,7 +296,45 @@ object ReconcilerEngine {
             return sameExtensionFamily(local.displayName, cloud.fileName)
         }
 
-        fun findMatchingCloudOnlySha1(local: LocalMediaEntity): String? {
+        fun isStrictBothAbsorbKindAndExtension(local: LocalMediaEntity, cloud: CloudMediaEntity): Boolean =
+            local.mediaKind == cloud.mediaKind &&
+                sameExtensionFamily(local.displayName, cloud.fileName)
+
+        fun canAbsorbLeftoverThumbForBoth(
+            bothKey: StrongKey,
+            cloud: CloudMediaEntity,
+            local: LocalMediaEntity,
+        ): Boolean {
+            val fullLocals = localByKey[bothKey].orEmpty()
+            if (fullLocals.isEmpty()) return false
+            val cloudBucketKey = canonicalBucketKey(cloud.bucketName)
+            val cloudStemLower = fileNameStemLower(cloud.fileName)
+            val localBucketKey = canonicalBucketKey(local.bucketName)
+
+            // If a full-res matched copy ALREADY exists with the exact same stem + compatible extension
+            // inside the cloud's canonical bucket (or the candidate's canonical bucket), this smaller
+            // local file is NOT a leftover post-download thumbnail (e.g. it may be a user edit) — NEVER swallow it!
+            // Disambiguated download copies like `MVIMG_xxx (1).jpg` have a different stem, and preserved
+            // copies in `云翼本地保留` live outside the cloud's canonical bucket, so genuine leftover thumbs
+            // inside the cloud's canonical bucket with the exact cloud stem remain eligible.
+            val hasFullResAtExactCloudStemInCloudBucket = fullLocals.any { fullLocal ->
+                canonicalBucketKey(fullLocal.bucketName) == cloudBucketKey &&
+                    fileNameStemLower(fullLocal.displayName) == cloudStemLower &&
+                    sameExtensionFamily(fullLocal.displayName, cloud.fileName)
+            }
+            if (hasFullResAtExactCloudStemInCloudBucket) return false
+
+            val hasFullResAtExactStemInLocalBucket = fullLocals.any { fullLocal ->
+                canonicalBucketKey(fullLocal.bucketName) == localBucketKey &&
+                    fileNameStemLower(fullLocal.displayName) == cloudStemLower &&
+                    sameExtensionFamily(fullLocal.displayName, local.displayName)
+            }
+            if (hasFullResAtExactStemInLocalBucket) return false
+
+            return true
+        }
+
+        fun findMatchingCloudTarget(local: LocalMediaEntity): HeuristicMatchTarget? {
             if (!enableOfficialThumbHeuristic) return null
             if (local.sizeBytes <= 0L) return null
             // Never heuristically classify a user's explicitly preserved local copy as a cloud thumbnail.
@@ -219,10 +349,10 @@ object ReconcilerEngine {
             val highEntropyName = LocalSlimmer.hasHighEntropyTimestampedName(local.displayName)
             val tKey = ThumbMatchKey(
                 stemLower = stemLower,
-                bucketLower = local.bucketName.trim().lowercase(),
+                bucketLower = canonicalBucketKey(local.bucketName),
             )
 
-            // Tier 1: Same album bucket + exact filename stem + compatible extension family.
+            // Tier 1 (CLOUD_ONLY): Same canonical album bucket + exact filename stem + compatible extension family.
             val sameBucketMatch = cloudOnlyByBucketAndStem[tKey]?.firstOrNull { (_, cloud) ->
                 isCompatibleKindAndExtension(local, cloud) &&
                     isOfficialThumbnailSizeCompatible(local.sizeBytes, cloud.sizeBytes) &&
@@ -230,7 +360,7 @@ object ReconcilerEngine {
             }
             if (sameBucketMatch != null) return sameBucketMatch.first
 
-            // Tier 2: Cross-bucket fallback ONLY when BOTH local & cloud live in Xiaomi stock/server
+            // Tier 2 (CLOUD_ONLY): Cross-bucket fallback ONLY when BOTH local & cloud live in Xiaomi stock/server
             // album aliases (e.g. Camera / Screenshots / snapshot / Album_xxx) — never third-party edit folders!
             if (highEntropyName && isXiaomiStockOrServerBucket(local.bucketName)) {
                 val crossBucketMatch = cloudOnlyByStem[stemLower]?.firstOrNull { (_, cloud) ->
@@ -241,21 +371,52 @@ object ReconcilerEngine {
                 if (crossBucketMatch != null) return crossBucketMatch.first
             }
 
+            // P0-4 + P0-1 hardened (BOTH absorption): Strictly suppress ONLY genuine leftover EXIF-less
+            // thumbnails of an active BOTH original (e.g. downloaded as `MVIMG_xxx (1).jpg` or kept in
+            // `云翼本地保留`):
+            // - Strictly SAME mediaKind + compatible extension family (never swallows a .jpg frame next to .mp4)
+            // - Strict thumbnail size bounds (photo <= 1 MiB & <= 25%; video <= 16 MiB & <= 35%)
+            // - Mandatory timestamp agreement
+            // - Blocked if a full-res copy already occupies the exact cloud stem in the cloud's canonical bucket
+            // - Tier 2 NEVER includes Creative/创意 or non-origin edit folders!
+            val sameBucketBothMatch = bothCloudByBucketAndStem[tKey]?.firstOrNull { (bothKey, cloud) ->
+                canAbsorbLeftoverThumbForBoth(bothKey, cloud, local) &&
+                    isStrictBothAbsorbKindAndExtension(local, cloud) &&
+                    isStrictBothAbsorbSizeCompatible(isPhoto, local.sizeBytes, cloud.sizeBytes) &&
+                    isCompatibleTimestamp(local.dateTakenMs, cloud.takenTimeMs)
+            }
+            if (sameBucketBothMatch != null) return HeuristicMatchTarget.AbsorbedByBoth
+
+            if (highEntropyName && isXiaomiOriginStockOrServerBucket(local.bucketName)) {
+                val crossBucketBothMatch = bothCloudByStem[stemLower]?.firstOrNull { (bothKey, cloud) ->
+                    cloud.bucketName.trim().lowercase().startsWith("album_") &&
+                        canAbsorbLeftoverThumbForBoth(bothKey, cloud, local) &&
+                        isStrictBothAbsorbKindAndExtension(local, cloud) &&
+                        isStrictBothAbsorbSizeCompatible(isPhoto, local.sizeBytes, cloud.sizeBytes) &&
+                        isCompatibleTimestamp(local.dateTakenMs, cloud.takenTimeMs)
+                }
+                if (crossBucketBothMatch != null) return HeuristicMatchTarget.AbsorbedByBoth
+            }
+
             return null
         }
 
-        if (enableOfficialThumbHeuristic && cloudOnlyByStem.isNotEmpty()) {
+        if (enableOfficialThumbHeuristic && (cloudOnlyByStem.isNotEmpty() || bothCloudByStem.isNotEmpty())) {
             val localKeyIter = localByKey.entries.iterator()
             while (localKeyIter.hasNext()) {
                 val (key, locals) = localKeyIter.next()
                 if (!cloudByKey[key].isNullOrEmpty()) continue
                 val remaining = mutableListOf<LocalMediaEntity>()
                 for (local in locals) {
-                    val matchedCloudSha1 = findMatchingCloudOnlySha1(local)
-                    if (matchedCloudSha1 != null) {
-                        slimLocalsBySha1.getOrPut(matchedCloudSha1) { mutableListOf() }.add(local)
-                    } else {
-                        remaining.add(local)
+                    when (val matched = findMatchingCloudTarget(local)) {
+                        is HeuristicMatchTarget.CloudOnlySha1 -> {
+                            slimLocalsBySha1.getOrPut(matched.sha1) { mutableListOf() }.add(local)
+                        }
+                        is HeuristicMatchTarget.UnhashedCloudOnly -> {
+                            slimLocalsByUnhashedCloudId.getOrPut(matched.cloudFileId) { mutableListOf() }.add(local)
+                        }
+                        HeuristicMatchTarget.AbsorbedByBoth -> Unit
+                        null -> remaining.add(local)
                     }
                 }
                 if (remaining.isEmpty()) {
@@ -270,10 +431,19 @@ object ReconcilerEngine {
                 val iter = unhashedLocals.iterator()
                 while (iter.hasNext()) {
                     val local = iter.next()
-                    val matchedCloudSha1 = findMatchingCloudOnlySha1(local)
-                    if (matchedCloudSha1 != null) {
-                        slimLocalsBySha1.getOrPut(matchedCloudSha1) { mutableListOf() }.add(local)
-                        iter.remove()
+                    when (val matched = findMatchingCloudTarget(local)) {
+                        is HeuristicMatchTarget.CloudOnlySha1 -> {
+                            slimLocalsBySha1.getOrPut(matched.sha1) { mutableListOf() }.add(local)
+                            iter.remove()
+                        }
+                        is HeuristicMatchTarget.UnhashedCloudOnly -> {
+                            slimLocalsByUnhashedCloudId.getOrPut(matched.cloudFileId) { mutableListOf() }.add(local)
+                            iter.remove()
+                        }
+                        HeuristicMatchTarget.AbsorbedByBoth -> {
+                            iter.remove()
+                        }
+                        null -> Unit
                     }
                 }
             }
@@ -290,10 +460,8 @@ object ReconcilerEngine {
             sizesPerSha1.getOrPut(key.sha1) { HashSet() }.add(key.sizeBytes)
         }
 
-        val consumedSlimSha1s = HashSet<String>()
-
         val result = ArrayList<UnifiedMediaEntity>(
-            allStrongKeys.size + slimLocalsBySha1.size + unhashedLocals.size + unhashedClouds.size,
+            allStrongKeys.size + unhashedLocals.size + unhashedClouds.size,
         )
 
         for (key in allStrongKeys) {
@@ -317,7 +485,6 @@ object ReconcilerEngine {
                         existing = existingStatuses[unifiedId],
                         newState = DisplayState.BOTH,
                     )
-                    consumedSlimSha1s.add(key.sha1)
                     result.add(
                         UnifiedMediaEntity(
                             unifiedId = unifiedId,
@@ -391,9 +558,6 @@ object ReconcilerEngine {
                 clouds.isNotEmpty() -> {
                     val primaryCloud = choosePrimaryCloud(clouds)
                     val slimLocal = slimLocalsBySha1[key.sha1]?.let { choosePrimaryLocal(it) }
-                    if (slimLocal != null) {
-                        consumedSlimSha1s.add(key.sha1)
-                    }
                     val thumbId = resolveThumbId(clouds, key.sha1, normalizedThumbMap)
                     val thumbUrl = resolveThumbUrl(clouds, primaryCloud)
                     val takenTimeMs = slimLocal?.dateTakenMs ?: primaryCloud.takenTimeMs
@@ -435,47 +599,9 @@ object ReconcilerEngine {
             }
         }
 
-        // Preserve any slimmed local thumbnails whose cloud original hasn't been paged in yet,
-        // STRICTLY marking `isSlimThumbnail = true` so AutoBackup & manual backup NEVER upload them!
-        for ((sha1, slimList) in slimLocalsBySha1) {
-            if (sha1 in consumedSlimSha1s) continue
-            val primarySlim = choosePrimaryLocal(slimList)
-            val unifiedId = "local:${primarySlim.mediaStoreId}"
-            val takenTimeMs = primarySlim.dateTakenMs
-            val (status, error) = carryOverStatus(
-                existing = existingStatuses[unifiedId],
-                newState = DisplayState.LOCAL_ONLY,
-            )
-            result.add(
-                UnifiedMediaEntity(
-                    unifiedId = unifiedId,
-                    primaryLocalId = primarySlim.mediaStoreId,
-                    localContentUri = primarySlim.contentUri,
-                    localCount = slimList.size,
-                    primaryCloudId = null,
-                    cloudThumbFileId = null,
-                    cloudThumbUrl = null,
-                    cloudCount = 0,
-                    displayState = DisplayState.LOCAL_ONLY.name,
-                    syncStatus = status.name,
-                    takenTimeMs = takenTimeMs,
-                    dayBucket = DateTakenParser.computeDayBucket(takenTimeMs, zoneId),
-                    displayName = primarySlim.displayName,
-                    bucketName = primarySlim.bucketName,
-                    sizeBytes = primarySlim.sizeBytes,
-                    mediaKind = primarySlim.mediaKind,
-                    mimeType = primarySlim.mimeType,
-                    width = primarySlim.width,
-                    height = primarySlim.height,
-                    durationMs = primarySlim.durationMs,
-                    sha1 = sha1,
-                    isMotionPhoto = false,
-                    microVideoOffset = null,
-                    lastError = error,
-                    isSlimThumbnail = true,
-                ),
-            )
-        }
+        // HARD SAFETY INVARIANT: Confirmed slim thumbnails (`isSlimThumbnail = true`) NEVER emit as
+        // `LOCAL_ONLY` in `unified_media`. They remain in `local_media` and attach seamlessly onto their
+        // `CLOUD_ONLY` original (or are absorbed into `BOTH`) once the cloud original is indexed.
 
         for (local in unhashedLocals) {
             val unifiedId = "local:${local.mediaStoreId}"
@@ -516,7 +642,8 @@ object ReconcilerEngine {
 
         for (cloud in unhashedClouds) {
             val unifiedId = "cloud:${cloud.cloudFileId}"
-            val takenTimeMs = cloud.takenTimeMs
+            val slimLocal = slimLocalsByUnhashedCloudId[cloud.cloudFileId]?.let { choosePrimaryLocal(it) }
+            val takenTimeMs = slimLocal?.dateTakenMs ?: cloud.takenTimeMs
             val (status, error) = carryOverStatus(
                 existing = existingStatuses[unifiedId],
                 newState = DisplayState.CLOUD_ONLY,
@@ -524,8 +651,8 @@ object ReconcilerEngine {
             result.add(
                 UnifiedMediaEntity(
                     unifiedId = unifiedId,
-                    primaryLocalId = null,
-                    localContentUri = null,
+                    primaryLocalId = slimLocal?.mediaStoreId,
+                    localContentUri = slimLocal?.contentUri,
                     localCount = 0,
                     primaryCloudId = cloud.cloudFileId,
                     cloudThumbFileId = cloud.cloudThumbFileId,
@@ -536,17 +663,18 @@ object ReconcilerEngine {
                     takenTimeMs = takenTimeMs,
                     dayBucket = DateTakenParser.computeDayBucket(takenTimeMs, zoneId),
                     displayName = cloud.fileName,
-                    bucketName = cloud.bucketName,
+                    bucketName = slimLocal?.bucketName ?: cloud.bucketName,
                     sizeBytes = cloud.sizeBytes,
                     mediaKind = cloud.mediaKind,
                     mimeType = cloud.mimeType,
-                    width = 0,
-                    height = 0,
+                    width = slimLocal?.width ?: 0,
+                    height = slimLocal?.height ?: 0,
                     durationMs = 0L,
                     sha1 = null,
                     isMotionPhoto = false,
                     microVideoOffset = null,
                     lastError = error,
+                    isSlimThumbnail = slimLocal != null,
                 ),
             )
         }

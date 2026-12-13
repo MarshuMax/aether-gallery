@@ -21,6 +21,22 @@ fn get_string(env: &mut JNIEnv, s: JString) -> Result<String, MiCloudError> {
         .map_err(|e| MiCloudError::invalid_params(format!("JNI string error: {e}"), 10008))
 }
 
+fn get_optional_trimmed_string(
+    env: &mut JNIEnv,
+    s: JString,
+) -> Result<Option<String>, MiCloudError> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    let raw = get_string(env, s)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
 fn new_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     env.new_string(s)
         .map(|js| js.into_raw())
@@ -503,6 +519,8 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFi
     local_create_time_ms: jlong,
     local_modify_time_ms: jlong,
     source_path: JString,
+    expected_size_bytes: jlong,
+    expected_sha1: JString,
 ) -> jstring {
     jni_json_call(&mut env, |env| {
         let cfg = parse_session(env, session_json)?;
@@ -510,6 +528,12 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFi
         let fname = get_string(env, file_name)?;
         let mime = get_string(env, mime_type)?;
         let src = get_string(env, source_path)?;
+        let expected_size = if expected_size_bytes > 0 {
+            Some(expected_size_bytes as u64)
+        } else {
+            None
+        };
+        let expected_sha = get_optional_trimmed_string(env, expected_sha1)?;
         let (res, ck) = if is_gallery_mode == JNI_TRUE {
             micloud_http::gallery_upload_file(
                 &cfg,
@@ -519,6 +543,8 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFi
                 local_create_time_ms,
                 local_modify_time_ms,
                 &src,
+                expected_size,
+                expected_sha.as_deref(),
             )?
         } else {
             micloud_http::drive_upload_file(
@@ -529,6 +555,8 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFi
                 local_create_time_ms,
                 local_modify_time_ms,
                 &src,
+                expected_size,
+                expected_sha.as_deref(),
             )?
         };
         Ok(JniEnvelope::ok(res, ck))
@@ -547,12 +575,20 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFd
     local_create_time_ms: jlong,
     local_modify_time_ms: jlong,
     raw_fd: jint,
+    expected_size_bytes: jlong,
+    expected_sha1: JString,
 ) -> jstring {
     jni_json_call(&mut env, |env| {
         let cfg = parse_session(env, session_json)?;
         let parent = get_string(env, parent_id)?;
         let fname = get_string(env, file_name)?;
         let mime = get_string(env, mime_type)?;
+        let expected_size = if expected_size_bytes > 0 {
+            Some(expected_size_bytes as u64)
+        } else {
+            None
+        };
+        let expected_sha = get_optional_trimmed_string(env, expected_sha1)?;
         let (res, ck) = if is_gallery_mode == JNI_TRUE {
             micloud_http::gallery_upload_raw_fd(
                 &cfg,
@@ -562,6 +598,8 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFd
                 local_create_time_ms,
                 local_modify_time_ms,
                 raw_fd,
+                expected_size,
+                expected_sha.as_deref(),
             )?
         } else {
             micloud_http::drive_upload_raw_fd(
@@ -572,6 +610,8 @@ pub extern "system" fn Java_com_midrive_gallery_rust_AetherNative_nativeUploadFd
                 local_create_time_ms,
                 local_modify_time_ms,
                 raw_fd,
+                expected_size,
+                expected_sha.as_deref(),
             )?
         };
         Ok(JniEnvelope::ok(res, ck))

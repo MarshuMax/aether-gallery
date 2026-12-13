@@ -581,6 +581,7 @@ class RustCloudStorageProvider(
         localCreateTimeMs: Long,
         localModifyTimeMs: Long,
         pfd: ParcelFileDescriptor,
+        precomputedSha1: String? = null,
         onProgress: ((CloudUploadProgress) -> Unit)? = null,
     ): CloudUploadResult {
         val statSize = pfd.statSize
@@ -589,6 +590,7 @@ class RustCloudStorageProvider(
                 "待上传文件大小已变动（预期 $sizeBytes 字节，实际 $statSize 字节），已中止上传",
             )
         }
+        val expectedSha1Norm = precomputedSha1?.trim()?.lowercase().orEmpty()
         val okHttpUpload: suspend () -> CloudUploadResult = {
             fallbackProvider.uploadFile(
                 parentId = parentId,
@@ -598,7 +600,7 @@ class RustCloudStorageProvider(
                 localCreateTimeMs = localCreateTimeMs,
                 localModifyTimeMs = localModifyTimeMs,
                 openStream = { openSeekableStreamFromPfd(pfd) },
-                precomputedSha1 = null,
+                precomputedSha1 = precomputedSha1,
                 onProgress = onProgress,
             )
         }
@@ -619,11 +621,18 @@ class RustCloudStorageProvider(
                         localCreateTimeMs = localCreateTimeMs,
                         localModifyTimeMs = localModifyTimeMs,
                         rawFd = pfd.fd,
+                        expectedSizeBytes = sizeBytes,
+                        expectedSha1 = expectedSha1Norm,
                     )
                 }
                 if (dto.sizeBytes != sizeBytes) {
                     throw CloudException.StorageError(
                         "上传字节数不一致（预期 $sizeBytes 字节，实际 ${dto.sizeBytes} 字节），已拒绝确认",
+                    )
+                }
+                if (expectedSha1Norm.isNotEmpty() && !dto.sha1.equals(expectedSha1Norm, ignoreCase = true)) {
+                    throw CloudException.StorageError(
+                        "上传文件指纹不一致（预期 $expectedSha1Norm，实际 ${dto.sha1}），已拒绝确认",
                     )
                 }
                 onProgress?.invoke(CloudUploadProgress(dto.sizeBytes, dto.sizeBytes, 1, 1))
@@ -694,6 +703,7 @@ class RustCloudStorageProvider(
                     "待上传文件暂存长度不一致（预期 $sizeBytes 字节，实际 $copiedBytes 字节）",
                 )
             }
+            val expectedSha1Norm = precomputedSha1?.trim()?.lowercase().orEmpty()
             return withDnsFallback(
                 allowConnectionAbort = false,
                 rustBlock = {
@@ -708,11 +718,18 @@ class RustCloudStorageProvider(
                             localCreateTimeMs = localCreateTimeMs,
                             localModifyTimeMs = localModifyTimeMs,
                             sourcePath = stagedFile.absolutePath,
+                            expectedSizeBytes = sizeBytes,
+                            expectedSha1 = expectedSha1Norm,
                         )
                     }
                     if (dto.sizeBytes != sizeBytes) {
                         throw CloudException.StorageError(
                             "上传字节数不一致（预期 $sizeBytes 字节，实际 ${dto.sizeBytes} 字节），已拒绝确认",
+                        )
+                    }
+                    if (expectedSha1Norm.isNotEmpty() && !dto.sha1.equals(expectedSha1Norm, ignoreCase = true)) {
+                        throw CloudException.StorageError(
+                            "上传文件指纹不一致（预期 $expectedSha1Norm，实际 ${dto.sha1}），已拒绝确认",
                         )
                     }
                     onProgress?.invoke(CloudUploadProgress(dto.sizeBytes, dto.sizeBytes, 1, 1))

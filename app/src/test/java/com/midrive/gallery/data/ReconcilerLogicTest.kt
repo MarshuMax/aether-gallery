@@ -460,18 +460,40 @@ class ReconcilerLogicTest {
         )
 
         assertTrue(com.midrive.gallery.data.media.LocalSlimmer.MAX_DETECT_SLIM_FILE_BYTES >= 1_500_000L)
-        // R2-NEW-6: Bare 40-hex strings and JSON missing "ext" must NOT be classified as Xiaomi slim EXIF.
+        // Bare 40-hex strings, extra keys, and invalid "ext" must NOT be classified as Xiaomi slim EXIF,
+        // while real Xiaomi {"sha1":"<40-hex>"} (without "ext") is accepted by parseXiaomiSlimSha1
+        // and rejected by parseXiaomiSlimSha1Strict (in-place overwrite gate).
         assertNull(com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1(sampleSha1.uppercase()))
-        assertNull(com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1("""{"sha1":"$sampleSha1"}"""))
+        assertNull(com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1("""{"app":"x","sha1":"$sampleSha1"}"""))
+        assertNull(com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1("""{"ext":"../jpg","sha1":"$sampleSha1"}"""))
+        assertNull(com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1("""{"ext":"a b","sha1":"$sampleSha1"}"""))
+        assertEquals(
+            sampleSha1,
+            com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1("""{"sha1":"$sampleSha1"}"""),
+        )
+        assertNull(
+            com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1Strict("""{"sha1":"$sampleSha1"}"""),
+        )
         assertEquals(
             sampleSha1,
             com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1(
                 """{"ext":"jpg","sha1":"${sampleSha1.uppercase()}"}""",
             ),
         )
+        assertEquals(
+            sampleSha1,
+            com.midrive.gallery.data.media.LocalSlimmer.parseXiaomiSlimSha1Strict(
+                """{"ext":"jpg","sha1":"${sampleSha1.uppercase()}"}""",
+            ),
+        )
         assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage("shot.png", "image/png", MediaKind.PHOTO.name))
         assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage("shot.heic", "image/heic", MediaKind.PHOTO.name))
+        assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage("shot.jpe", "image/jpeg", MediaKind.PHOTO.name))
+        assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage("shot.jfif", "image/jpeg", MediaKind.PHOTO.name))
+        assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage("shot.avif", "image/avif", MediaKind.PHOTO.name))
         assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isSlimDetectableVideo("clip.mp4", "video/mp4", MediaKind.VIDEO.name))
+        assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isSlimDetectableVideo("clip.3gp", "video/3gpp", MediaKind.VIDEO.name))
+        assertTrue(com.midrive.gallery.data.media.LocalSlimmer.isSlimDetectableVideo("clip.m4v", "video/x-m4v", MediaKind.VIDEO.name))
 
         val unified = ReconcilerEngine.reconcile(
             localItems = listOf(officialThumb),
@@ -1079,6 +1101,414 @@ class ReconcilerLogicTest {
         assertEquals(116.4074, coords.second, 0.0001)
         assertNull(resolver.parseIso6709Location("+0.0000+0.0000/"))
         assertEquals("3990,11641", resolver.quantizeGeoCell(39.9042, 116.4074))
+    }
+
+    @Test
+    fun unmatchedSlimThumbnailNeverAppearsInLocalOnlyAndLinksOnceCloudArrives() {
+        val slimLocal = sampleLocal(
+            id = 9601L,
+            name = "IMG_20261212_100000.jpg",
+            sizeBytes = 65_000L,
+            sha1 = sampleSha1,
+            isSlimThumbnail = true,
+        )
+
+        // With empty cloudItems (e.g. before backfill finishes), slim thumbnail MUST emit 0 LOCAL_ONLY rows.
+        val beforeCloud = ReconcilerEngine.reconcile(
+            localItems = listOf(slimLocal),
+            cloudItems = emptyList(),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertTrue("Unmatched slim thumbnail must produce 0 unified rows", beforeCloud.isEmpty())
+
+        // Even in Drive mode (enableOfficialThumbHeuristic = false), confirmed slim thumbnails MUST NOT leak into LOCAL_ONLY.
+        val driveMode = ReconcilerEngine.reconcile(
+            localItems = listOf(slimLocal),
+            cloudItems = emptyList(),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = false,
+        )
+        assertTrue("Confirmed slim thumbnail must produce 0 LOCAL_ONLY rows in Drive mode", driveMode.isEmpty())
+
+        // Once the cloud original arrives, the slim thumbnail links cleanly onto CLOUD_ONLY.
+        val cloudOrig = sampleCloud(
+            id = "gal_orig_9601",
+            name = "IMG_20261212_100000.jpg",
+            sizeBytes = 4_800_000L,
+            sha1 = sampleSha1,
+            thumbUrl = "https://i.mi.com/gallery/thumb/9601",
+        )
+        val afterCloud = ReconcilerEngine.reconcile(
+            localItems = listOf(slimLocal),
+            cloudItems = listOf(cloudOrig),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(1, afterCloud.size)
+        val linked = afterCloud.single()
+        assertEquals(DisplayState.CLOUD_ONLY.name, linked.displayState)
+        assertEquals(slimLocal.contentUri, linked.localContentUri)
+        assertEquals(slimLocal.mediaStoreId, linked.primaryLocalId)
+        assertEquals(0, linked.localCount)
+        assertEquals(1, linked.cloudCount)
+        assertTrue(linked.isSlimThumbnail)
+    }
+
+    @Test
+    fun confirmedSlimThumbnailWithNullSha1NeverLeaksIntoLocalOnly() {
+        val slimWithoutSha1 = sampleLocal(
+            id = 9602L,
+            name = "IMG_20261212_100500.jpg",
+            sizeBytes = 42_000L,
+            sha1 = null,
+            isSlimThumbnail = true,
+        )
+        val result = ReconcilerEngine.reconcile(
+            localItems = listOf(slimWithoutSha1),
+            cloudItems = emptyList(),
+            zoneId = utcZone,
+        )
+        assertTrue("Confirmed slim thumbnail with null sha1 must never emit LOCAL_ONLY", result.isEmpty())
+    }
+
+    @Test
+    fun deletePlanExcludesSlimThumbnailsFromLocalOnlyCountsAndEligibility() {
+        val slimLocalOnly = sampleUnified(
+            id = "local:9701",
+            state = DisplayState.LOCAL_ONLY,
+            sizeBytes = 50_000L,
+        ).copy(isSlimThumbnail = true)
+        val realLocalOnly = sampleUnified(
+            id = "local:9702",
+            state = DisplayState.LOCAL_ONLY,
+            sizeBytes = 3_000_000L,
+        ).copy(isSlimThumbnail = false)
+
+        val slimOnlyPlan = DeletePlanBuilder.buildDeletePlan(listOf(slimLocalOnly))
+        assertEquals(0, slimOnlyPlan.localOnlyCount)
+        assertEquals(0L, slimOnlyPlan.releasableLocalBytes)
+        assertFalse(slimOnlyPlan.canDeleteLocalOnly)
+        assertFalse(slimOnlyPlan.hasUnbackedLocalItems)
+
+        val mixedPlan = DeletePlanBuilder.buildDeletePlan(listOf(slimLocalOnly, realLocalOnly))
+        assertEquals(1, mixedPlan.localOnlyCount)
+        assertEquals(3_000_000L, mixedPlan.releasableLocalBytes)
+        assertTrue(mixedPlan.canDeleteLocalOnly)
+    }
+
+    @Test
+    fun bilingualBucketAliasesMatchInTier1WhileDownloadNeverCrossBucketPairsInTier2() {
+        val pairs = listOf(
+            "Download" to "下载",
+            "WeiXin" to "微信",
+            "ScreenRecorder" to "屏幕录制",
+        )
+        for ((idx, pair) in pairs.withIndex()) {
+            val (localBucket, cloudBucket) = pair
+            val fileName = "IMG_20261212_11000${idx}.jpg"
+            val cloudOrig = sampleCloud(
+                id = "gal_bilingual_$idx",
+                name = fileName,
+                sizeBytes = 5_000_000L,
+                sha1 = sampleSha1,
+                bucketName = cloudBucket,
+            )
+            val localThumb = sampleLocal(
+                id = 9800L + idx,
+                name = fileName,
+                sizeBytes = 320_000L,
+                sha1 = otherSha1,
+                isSlimThumbnail = false,
+                bucketName = localBucket,
+            )
+            val reconciled = ReconcilerEngine.reconcile(
+                localItems = listOf(localThumb),
+                cloudItems = listOf(cloudOrig),
+                zoneId = utcZone,
+                enableOfficialThumbHeuristic = true,
+            )
+            assertEquals("Expected $localBucket <-> $cloudBucket to pair", 1, reconciled.size)
+            assertEquals(DisplayState.CLOUD_ONLY.name, reconciled.single().displayState)
+            assertTrue(reconciled.single().isSlimThumbnail)
+            assertEquals(localThumb.contentUri, reconciled.single().localContentUri)
+        }
+
+        // Download / 下载 MUST NOT be in Tier 2 stock cross-bucket whitelist.
+        assertFalse(ReconcilerEngine.isXiaomiStockOrServerBucket("Download"))
+        assertFalse(ReconcilerEngine.isXiaomiStockOrServerBucket("下载"))
+        val downloadLocal = sampleLocal(
+            id = 9850L,
+            name = "IMG_20261212_115500.jpg",
+            sizeBytes = 320_000L,
+            sha1 = otherSha1,
+            isSlimThumbnail = false,
+            bucketName = "Download",
+        )
+        val cameraCloud = sampleCloud(
+            id = "gal_cam_9850",
+            name = "IMG_20261212_115500.jpg",
+            sizeBytes = 5_000_000L,
+            sha1 = sampleSha1,
+            bucketName = "Camera",
+        )
+        val noCrossBucket = ReconcilerEngine.reconcile(
+            localItems = listOf(downloadLocal),
+            cloudItems = listOf(cameraCloud),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(2, noCrossBucket.size)
+        assertTrue(noCrossBucket.any { it.displayState == DisplayState.LOCAL_ONLY.name })
+    }
+
+    @Test
+    fun postDownloadExiflessThumbnailIsAbsorbedWhenOriginalExistsAsRenamedOrPreservedBoth() {
+        val cloudOrig = sampleCloud(
+            id = "gal_mvimg_postdl",
+            name = "MVIMG_20261212_120000.jpg",
+            sizeBytes = 10_000_000L,
+            sha1 = sampleSha1,
+            bucketName = "Camera",
+        )
+        // Downloaded full-res original saved as `MVIMG_20261212_120000 (1).jpg` (matches cloud -> BOTH).
+        val downloadedCopy = sampleLocal(
+            id = 9901L,
+            name = "MVIMG_20261212_120000 (1).jpg",
+            sizeBytes = 10_000_000L,
+            sha1 = sampleSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        // Leftover 376 KB EXIF-less Xiaomi thumbnail at `MVIMG_20261212_120000.jpg`.
+        val leftoverThumb = sampleLocal(
+            id = 9902L,
+            name = "MVIMG_20261212_120000.jpg",
+            sizeBytes = 376_000L,
+            sha1 = otherSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+
+        val result = ReconcilerEngine.reconcile(
+            localItems = listOf(downloadedCopy, leftoverThumb),
+            cloudItems = listOf(cloudOrig),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(1, result.size)
+        val single = result.single()
+        assertEquals(DisplayState.BOTH.name, single.displayState)
+        assertEquals(9901L, single.primaryLocalId)
+        assertEquals("gal_mvimg_postdl", single.primaryCloudId)
+
+        // Same when full-res original lives in 云翼本地保留!
+        val preservedOriginal = sampleLocal(
+            id = 9903L,
+            name = "MVIMG_20261212_120000.jpg",
+            sizeBytes = 10_000_000L,
+            sha1 = sampleSha1,
+            isSlimThumbnail = false,
+            bucketName = "云翼本地保留",
+        ).copy(relativePath = "Pictures/云翼本地保留/")
+
+        val resultPreserved = ReconcilerEngine.reconcile(
+            localItems = listOf(preservedOriginal, leftoverThumb),
+            cloudItems = listOf(cloudOrig),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(1, resultPreserved.size)
+        assertEquals(DisplayState.BOTH.name, resultPreserved.single().displayState)
+        assertEquals(9903L, resultPreserved.single().primaryLocalId)
+    }
+
+    @Test
+    fun p01AbsorbedByBothNeverSwallowsEditedCreativePhotoOrExportedVideoFrame() {
+        // Case 1: Edited 2.1 MB photo in DCIM/Creative next to 5 MB BOTH DCIM/Camera original -> MUST NOT be swallowed!
+        val cameraCloud = sampleCloud(
+            id = "gal_cam_orig_5mb",
+            name = "IMG_20261206_173055.jpg",
+            sizeBytes = 5_000_000L,
+            sha1 = sampleSha1,
+            bucketName = "Camera",
+        )
+        val cameraLocal = sampleLocal(
+            id = 9911L,
+            name = "IMG_20261206_173055.jpg",
+            sizeBytes = 5_000_000L,
+            sha1 = sampleSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        val creativeEdit = sampleLocal(
+            id = 9912L,
+            name = "IMG_20261206_173055.jpg",
+            sizeBytes = 2_100_000L,
+            sha1 = otherSha1,
+            isSlimThumbnail = false,
+            bucketName = "Creative",
+        ).copy(relativePath = "DCIM/Creative/")
+
+        val editResult = ReconcilerEngine.reconcile(
+            localItems = listOf(cameraLocal, creativeEdit),
+            cloudItems = listOf(cameraCloud),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(2, editResult.size)
+        assertTrue(editResult.any { it.displayState == DisplayState.BOTH.name && it.primaryLocalId == 9911L })
+        assertTrue(editResult.any { it.displayState == DisplayState.LOCAL_ONLY.name && it.primaryLocalId == 9912L })
+
+        // Even a small 400 KB edit in DCIM/Creative must NEVER be absorbed via Tier 2 against a BOTH Camera original!
+        val smallCreativeEdit = creativeEdit.copy(
+            mediaStoreId = 9913L,
+            sizeBytes = 400_000L,
+        )
+        val smallCreativeResult = ReconcilerEngine.reconcile(
+            localItems = listOf(cameraLocal.copy(displayName = "IMG_20261206_173055 (1).jpg"), smallCreativeEdit),
+            cloudItems = listOf(cameraCloud.copy(bucketName = "Album_999")),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(2, smallCreativeResult.size)
+        assertTrue(smallCreativeResult.any { it.displayState == DisplayState.LOCAL_ONLY.name && it.primaryLocalId == 9913L })
+
+        // Case 2: Exported 2.5 MB video frame .jpg next to 50 MB BOTH .mp4 in Camera -> MUST NOT be swallowed!
+        val videoCloud = sampleCloud(
+            id = "gal_vid_orig_50mb",
+            name = "VID_20261206_173055.mp4",
+            sizeBytes = 50_000_000L,
+            sha1 = sampleSha1,
+            mediaKind = MediaKind.VIDEO,
+            bucketName = "Camera",
+        )
+        val videoLocal = sampleLocal(
+            id = 9921L,
+            name = "VID_20261206_173055 (1).mp4",
+            sizeBytes = 50_000_000L,
+            sha1 = sampleSha1,
+            mediaKind = MediaKind.VIDEO,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        val exportedVideoFrame = sampleLocal(
+            id = 9922L,
+            name = "VID_20261206_173055.jpg",
+            sizeBytes = 2_500_000L,
+            sha1 = otherSha1,
+            mediaKind = MediaKind.PHOTO,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        // Also verify even a small 200 KB .jpg frame is NEVER swallowed by a BOTH .mp4!
+        val smallVideoFrame = exportedVideoFrame.copy(
+            mediaStoreId = 9923L,
+            sizeBytes = 200_000L,
+            sha1 = "22223333444455556666777788889999aaaabbbb",
+        )
+
+        val videoFrameResult = ReconcilerEngine.reconcile(
+            localItems = listOf(videoLocal, exportedVideoFrame, smallVideoFrame),
+            cloudItems = listOf(videoCloud),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(3, videoFrameResult.size)
+        assertEquals(1, videoFrameResult.count { it.displayState == DisplayState.BOTH.name })
+        assertEquals(2, videoFrameResult.count { it.displayState == DisplayState.LOCAL_ONLY.name })
+
+        // Case 3: Genuine 376 KB MVIMG thumbnail next to downloaded 10 MB MVIMG (1) BOTH copy IS absorbed cleanly!
+        val mvimgCloud = sampleCloud(
+            id = "gal_mvimg_10mb_p01",
+            name = "MVIMG_20261206_173055.jpg",
+            sizeBytes = 10_000_000L,
+            sha1 = sampleSha1,
+            bucketName = "Camera",
+        )
+        val mvimgDownloaded = sampleLocal(
+            id = 9931L,
+            name = "MVIMG_20261206_173055 (1).jpg",
+            sizeBytes = 10_000_000L,
+            sha1 = sampleSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        val mvimgThumb = sampleLocal(
+            id = 9932L,
+            name = "MVIMG_20261206_173055.jpg",
+            sizeBytes = 376_000L,
+            sha1 = otherSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+        val mvimgResult = ReconcilerEngine.reconcile(
+            localItems = listOf(mvimgDownloaded, mvimgThumb),
+            cloudItems = listOf(mvimgCloud),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(1, mvimgResult.size)
+        assertEquals(DisplayState.BOTH.name, mvimgResult.single().displayState)
+        assertEquals(9931L, mvimgResult.single().primaryLocalId)
+    }
+
+    @Test
+    fun parseXiaomiSlimSha1StrictRequiresExtWhileStandardParserAcceptsSha1OnlyAndUnicodePrefix() {
+        val sha1 = sampleSha1
+        val sha1OnlyJson = """{"sha1":"$sha1"}"""
+        val fullJson = """{"ext":"jpg","sha1":"$sha1"}"""
+        val nullExtJson = """{"ext":null,"sha1":"$sha1"}"""
+        val emptyExtJson = """{"ext":"","sha1":"$sha1"}"""
+        val unicodePrefixed = "  UNICODE\u0000\u0000$sha1OnlyJson"
+        val asciiPrefixed = "  ASCII\u0000\u0000$fullJson"
+
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(sha1OnlyJson))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(fullJson))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(nullExtJson))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(emptyExtJson))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(unicodePrefixed))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1(asciiPrefixed))
+
+        assertNull(LocalSlimmer.parseXiaomiSlimSha1Strict(sha1OnlyJson))
+        assertNull(LocalSlimmer.parseXiaomiSlimSha1Strict(nullExtJson))
+        assertNull(LocalSlimmer.parseXiaomiSlimSha1Strict(emptyExtJson))
+        assertNull(LocalSlimmer.parseXiaomiSlimSha1Strict(unicodePrefixed))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1Strict(fullJson))
+        assertEquals(sha1, LocalSlimmer.parseXiaomiSlimSha1Strict(asciiPrefixed))
+    }
+
+    @Test
+    fun unhashedCloudOriginalPairsWithExiflessLocalThumbnailAsCloudOnly() {
+        val unhashedCloud = sampleCloud(
+            id = "gal_unhashed_thumb_match",
+            name = "MVIMG_20261212_150000.jpg",
+            sizeBytes = 6_000_000L,
+            sha1 = null,
+            bucketName = "Camera",
+        )
+        val localThumb = sampleLocal(
+            id = 9951L,
+            name = "MVIMG_20261212_150000.jpg",
+            sizeBytes = 250_000L,
+            sha1 = otherSha1,
+            isSlimThumbnail = false,
+            bucketName = "Camera",
+        )
+
+        val result = ReconcilerEngine.reconcile(
+            localItems = listOf(localThumb),
+            cloudItems = listOf(unhashedCloud),
+            zoneId = utcZone,
+            enableOfficialThumbHeuristic = true,
+        )
+        assertEquals(1, result.size)
+        val item = result.single()
+        assertEquals("cloud:gal_unhashed_thumb_match", item.unifiedId)
+        assertEquals(DisplayState.CLOUD_ONLY.name, item.displayState)
+        assertTrue(item.isSlimThumbnail)
+        assertEquals(localThumb.contentUri, item.localContentUri)
+        assertEquals(9951L, item.primaryLocalId)
     }
 
     private fun sampleUnified(

@@ -161,6 +161,74 @@ class IncrementalSha1Hasher(
         return runCatching { contentResolver.openInputStream(uri) }.getOrNull()
     }
 
+    /**
+     * P1-4 fail-closed unredacted stream opener for uploads on API 29+:
+     * Uses [MediaStore.setRequireOriginal] (when `ACCESS_MEDIA_LOCATION` is granted) or direct
+     * filesystem read (when `MANAGE_EXTERNAL_STORAGE` is granted), and returns `null` rather
+     * than silently falling back to a GPS-redacted MediaStore stream!
+     */
+    fun openUnredactedOriginalStream(uri: Uri): InputStream? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return runCatching { contentResolver.openInputStream(uri) }.getOrNull()
+        }
+        if (hasMediaLocationPermission()) {
+            val originalStream = try {
+                val originalUri = MediaStore.setRequireOriginal(uri)
+                contentResolver.openInputStream(originalUri)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: UnsupportedOperationException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            if (originalStream != null) {
+                return originalStream
+            }
+        }
+        resolveDirectReadableDiskFile(uri)?.let { file ->
+            runCatching { FileInputStream(file) }.getOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * P1-4 fail-closed unredacted SHA-1 computation on API 29+ (used before pinning uploads and
+     * self-healing stale GPS-redacted cached hashes). Never falls back to redacted reads on API 29+.
+     */
+    suspend fun computeUnredactedSha1ForUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return@withContext computeSha1ForUri(uri)
+        }
+        if (!hasMediaLocationPermission()) {
+            val diskFile = resolveDirectReadableDiskFile(uri) ?: return@withContext null
+            return@withContext runCatching { computeSha1ForFile(diskFile) }.getOrNull()
+        }
+        if (com.midrive.gallery.rust.AetherNative.isAvailable) {
+            val originalUri = runCatching { MediaStore.setRequireOriginal(uri) }.getOrNull()
+            if (originalUri != null) {
+                val originalDigest = runCatching {
+                    contentResolver.openFileDescriptor(originalUri, "r")?.use { pfd ->
+                        com.midrive.gallery.rust.AetherNative.sha1Fd(pfd.fd)
+                    }
+                }.getOrNull()
+                if (originalDigest != null) {
+                    return@withContext originalDigest
+                }
+            }
+            resolveDirectReadableDiskFile(uri)?.let { file ->
+                com.midrive.gallery.rust.AetherNative.sha1FilePath(file.absolutePath)?.let {
+                    return@withContext it
+                }
+            }
+        }
+        runCatching {
+            openUnredactedOriginalStream(uri)?.use { stream ->
+                computeSha1FromStream(stream)
+            }
+        }.getOrNull()
+    }
+
     suspend fun computeSha1ForUri(uri: Uri): String? = withContext(Dispatchers.IO) {
         val hasMediaLocation = hasMediaLocationPermission()
         if (!hasMediaLocation) {

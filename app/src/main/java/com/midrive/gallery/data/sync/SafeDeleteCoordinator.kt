@@ -73,8 +73,10 @@ object DeletePlanBuilder {
             val bytes = item.sizeBytes.coerceAtLeast(0L)
             when (item.displayState) {
                 DisplayState.LOCAL_ONLY -> {
-                    localOnlyCount++
-                    releasableLocalBytes += bytes
+                    if (!item.isSlimThumbnail) {
+                        localOnlyCount++
+                        releasableLocalBytes += bytes
+                    }
                 }
                 DisplayState.CLOUD_ONLY -> {
                     cloudOnlyCount++
@@ -167,6 +169,8 @@ class SafeDeleteCoordinator(
         val engineMode: String? = null,
         val owner: String? = null,
         val preservedCopyByCloudId: Map<String, PreservedCopyRef> = emptyMap(),
+        val deleteMode: String? = null,
+        val localAlreadyDeleted: Boolean = false,
     )
 
     @Serializable
@@ -320,6 +324,8 @@ class SafeDeleteCoordinator(
                 val cloudResult = executeCloudTrashWithOutbox(
                     primaryUnifiedId = batch.affectedUnifiedIds.firstOrNull() ?: "batch",
                     cloudEntities = batch.cloudEntitiesAfterLocalApproval,
+                    deleteMode = DeleteMode.BOTH,
+                    localAlreadyDeleted = true,
                     keepOutboxOnZeroSuccess = true,
                 )
                 if (cloudResult.errorMessages.isNotEmpty()) {
@@ -374,7 +380,15 @@ class SafeDeleteCoordinator(
             var anyChanged = false
             for (op in retryable) {
                 if (outboxAbortFlag.get() || cloudProvider.currentSession() == null) break
-                if (op.retryCount >= MAX_OUTBOX_RETRIES) continue
+                if (op.retryCount >= MAX_OUTBOX_RETRIES) {
+                    opDao.updateState(
+                        opId = op.opId,
+                        state = STATE_ABORTED,
+                        retryCount = op.retryCount,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    continue
+                }
                 val payload = runCatching {
                     json.decodeFromString(PendingCloudDeletePayload.serializer(), op.payloadJson)
                 }.getOrNull()
@@ -389,24 +403,31 @@ class SafeDeleteCoordinator(
                 }
                 if (payload.engineMode != activeEngine) continue
 
-                // P0-6: Re-verify preserved local copies before replaying any Gallery CLOUD_ONLY delete!
-                val verifiedTargets = if (activeEngine == CloudEngineMode.XIAOMI_GALLERY.name &&
-                    payload.preservedCopyByCloudId.isNotEmpty()
-                ) {
+                // P1-2 Outbox safety: ONLY auto-replay if this is a verified DeleteMode.BOTH retry
+                // (where local files were already deleted in Step A) OR the target has a verified intact
+                // preservedCopyByCloudId on disk. NEVER silently auto-delete cloud originals from an
+                // unverified CLOUD_ONLY crash leftover!
+                val isVerifiedBothRetry = payload.deleteMode == DeleteMode.BOTH.name && payload.localAlreadyDeleted
+                val verifiedTargets = if (isVerifiedBothRetry) {
+                    payload.targets
+                } else {
                     payload.targets.filter { target ->
-                        val ref = payload.preservedCopyByCloudId[target.id] ?: return@filter true
+                        val ref = payload.preservedCopyByCloudId[target.id] ?: return@filter false
                         verifyPreservedUriIntact(
                             uri = Uri.parse(ref.uri),
                             expectedSizeBytes = ref.sizeBytes,
                             expectedSha1 = ref.sha1,
                         )
                     }
-                } else {
-                    payload.targets
                 }
 
                 if (verifiedTargets.isEmpty()) {
-                    opDao.deleteById(op.opId)
+                    opDao.updateState(
+                        opId = op.opId,
+                        state = STATE_ABORTED,
+                        retryCount = MAX_OUTBOX_RETRIES,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
                     continue
                 }
 
@@ -418,10 +439,12 @@ class SafeDeleteCoordinator(
                 ) break
                 val result = runCatching { cloudProvider.moveToTrash(targets) }.getOrNull()
                 if (result == null) {
+                    val nextRetryCount = op.retryCount + 1
+                    val nextState = if (nextRetryCount >= MAX_OUTBOX_RETRIES) STATE_ABORTED else STATE_FAILED
                     opDao.updateState(
                         opId = op.opId,
-                        state = STATE_FAILED,
-                        retryCount = op.retryCount + 1,
+                        state = nextState,
+                        retryCount = nextRetryCount,
                         updatedAtMs = System.currentTimeMillis(),
                     )
                     continue
@@ -436,6 +459,8 @@ class SafeDeleteCoordinator(
                 if (result.allSucceeded || remaining.isEmpty()) {
                     opDao.deleteById(op.opId)
                 } else {
+                    val nextRetryCount = op.retryCount + 1
+                    val nextState = if (nextRetryCount >= MAX_OUTBOX_RETRIES) STATE_ABORTED else STATE_FAILED
                     val remainingIds = remaining.mapTo(HashSet()) { it.id }
                     val shrunkPreserved = payload.preservedCopyByCloudId.filterKeys { it in remainingIds }
                     val shrunkJson = json.encodeToString(
@@ -445,8 +470,8 @@ class SafeDeleteCoordinator(
                     opDao.updatePayloadAndState(
                         opId = op.opId,
                         payloadJson = shrunkJson,
-                        state = STATE_FAILED,
-                        retryCount = op.retryCount + 1,
+                        state = nextState,
+                        retryCount = nextRetryCount,
                         updatedAtMs = System.currentTimeMillis(),
                     )
                 }
@@ -461,20 +486,28 @@ class SafeDeleteCoordinator(
         items: List<UnifiedMediaItem>,
         directReleaseConfirmed: Boolean,
     ): DeleteExecutionResult {
+        // HARD SAFETY INVARIANT: NEVER send a Xiaomi slim thumbnail to MediaStore.createTrashRequest!
         val applicable = items.filter {
-            it.displayState == DisplayState.LOCAL_ONLY || it.displayState == DisplayState.BOTH
+            !it.isSlimThumbnail && (it.displayState == DisplayState.LOCAL_ONLY || it.displayState == DisplayState.BOTH)
         }
         val skippedCount = items.size - applicable.size
         if (applicable.isEmpty()) {
-            return DeleteExecutionResult.Blocked("所选项目均仅存在于云端，无需删除本地副本")
+            val hasSlim = items.any { it.isSlimThumbnail }
+            return DeleteExecutionResult.Blocked(
+                if (hasSlim) {
+                    "所选项目为小米云端缩略图，已禁止删除本地以防联动误删云端原件"
+                } else {
+                    "所选项目均仅存在于云端，无需删除本地副本"
+                },
+            )
         }
 
         val bothCandidates = applicable.filter { it.displayState == DisplayState.BOTH }
-        val localOnlyCandidates = applicable.filter { it.displayState == DisplayState.LOCAL_ONLY }
+        val rawLocalOnlyCandidates = applicable.filter { it.displayState == DisplayState.LOCAL_ONLY }
 
         val gallery = cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY
         val route = localDeleteRoute(
-            gallery, bothCandidates.isNotEmpty(), localOnlyCandidates.isNotEmpty(),
+            gallery, bothCandidates.isNotEmpty(), rawLocalOnlyCandidates.isNotEmpty(),
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
             settingsStore.current().useDirectDeleteIfGranted,
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager(),
@@ -488,6 +521,39 @@ class SafeDeleteCoordinator(
         val verifiedBothItems = mutableListOf<UnifiedMediaItem>()
         val failedReasons = mutableListOf<String>()
         var ghostCloudCleaned = false
+
+        // P1-3: In XIAOMI_GALLERY mode, block trashing LOCAL_ONLY items inside stock synced folders
+        // when sha1 is missing or cloud backfill is incomplete, preventing HyperOS 2-way sync from
+        // deleting unindexed cloud originals!
+        val localOnlyCandidates = if (gallery && rawLocalOnlyCandidates.isNotEmpty()) {
+            val galleryIndexIncomplete = settingsStore.getGalleryBackfillNextPage() > 0 ||
+                settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_GALLERY) <= 0L
+            val allowed = mutableListOf<UnifiedMediaItem>()
+            for (item in rawLocalOnlyCandidates) {
+                val localRow = item.primaryLocalId?.let { db.localMediaDao().getById(it) }
+                if (localRow?.isSlimThumbnail == true) {
+                    failedReasons.add("${item.displayName}: 已检测为小米云端缩略图，禁止通过回收站删除")
+                    continue
+                }
+                val inStockSynced = isStockSyncedFolder(
+                    relativePath = localRow?.relativePath.orEmpty(),
+                    bucketName = localRow?.bucketName ?: item.bucketName,
+                )
+                if (inStockSynced && (item.sha1.isNullOrBlank() || galleryIndexIncomplete)) {
+                    val reason = if (galleryIndexIncomplete) {
+                        "小米云相册索引尚未全量同步完成，已禁止将同步目录中的「仅本地」文件移入系统回收站，以防系统双向同步误删云端原件"
+                    } else {
+                        "文件尚未完成 SHA-1 校验，无法确认云端是否已有原件，已禁止移入系统回收站以防误删云端"
+                    }
+                    failedReasons.add("${item.displayName}: $reason")
+                } else {
+                    allowed.add(item)
+                }
+            }
+            allowed
+        } else {
+            rawLocalOnlyCandidates
+        }
 
         // Direct release verifies each item just before use, avoiding stale batch-wide results.
         // Reversible system trash requests can verify the selection concurrently.
@@ -546,6 +612,9 @@ class SafeDeleteCoordinator(
         val verifiedItems = verifiedBothItems + localOnlyCandidates
         if (verifiedItems.isEmpty()) {
             if (ghostCloudCleaned) reconciler.reconcile()
+            if (bothCandidates.isEmpty() && failedReasons.isNotEmpty()) {
+                return DeleteExecutionResult.Blocked(failedReasons.first())
+            }
             val detail = failedReasons.firstOrNull() ?: "云端副本校验未通过"
             return DeleteExecutionResult.Blocked("云端安全校验未通过，已禁止删除本地文件（$detail）")
         }
@@ -950,6 +1019,8 @@ class SafeDeleteCoordinator(
             primaryUnifiedId = affectedUnifiedIds.first(),
             cloudEntities = cloudEntities,
             preservedCopyByCloudId = preservedCopyByCloudId,
+            deleteMode = DeleteMode.CLOUD_ONLY,
+            localAlreadyDeleted = false,
             keepOutboxOnZeroSuccess = false,
         )
         cancelledRemaining += cloudResult.cancelledCount
@@ -1209,6 +1280,8 @@ class SafeDeleteCoordinator(
             val cloudResult = executeCloudTrashWithOutbox(
                 primaryUnifiedId = affectedUnifiedIds.first(),
                 cloudEntities = cloudEntities,
+                deleteMode = DeleteMode.BOTH,
+                localAlreadyDeleted = false,
                 keepOutboxOnZeroSuccess = false,
             )
             resetSyncStatuses(affectedUnifiedIds)
@@ -1376,7 +1449,56 @@ class SafeDeleteCoordinator(
             localEntities
         }
 
-        if (verifiedLocalEntities.isEmpty()) {
+        // P1-2: Live TOCTOU slim-thumbnail & shrink check right before MediaStore.createTrashRequest
+        // for LOCAL_ONLY deletes so newly slimmed Xiaomi thumbnails NEVER reach Android Trash!
+        val finalTrashEntities = if (mode == DeleteMode.LOCAL_ONLY) {
+            val safe = ArrayList<LocalMediaEntity>(verifiedLocalEntities.size)
+            var markedAnySlim = false
+            for (entity in verifiedLocalEntities) {
+                if (cancelRequested.get()) {
+                    if (markedAnySlim) reconciler.reconcile()
+                    resetSyncStatuses(affectedUnifiedIds)
+                    reconciler.reconcile()
+                    return DeleteExecutionResult.Blocked("已取消本地释放操作，所有文件未被修改")
+                }
+                val uri = Uri.parse(entity.contentUri)
+                val isVideo = entity.mediaKind == MediaKind.VIDEO.name
+                val canCheckSlim = (!isVideo && LocalSlimmer.isExifReadableImage(entity.displayName, entity.mimeType, entity.mediaKind)) ||
+                    (isVideo && LocalSlimmer.isSlimDetectableVideo(entity.displayName, entity.mimeType, entity.mediaKind))
+                val liveSlimSha1 = if (canCheckSlim) {
+                    LocalSlimmer.detectSlimSha1(context, uri, isVideo = isVideo)
+                } else {
+                    null
+                }
+                if (liveSlimSha1 != null) {
+                    db.localMediaDao().markSlimmed(
+                        mediaStoreId = entity.mediaStoreId,
+                        sizeBytes = entity.sizeBytes,
+                        dateModifiedSec = entity.dateModifiedSec,
+                        originalSha1 = liveSlimSha1,
+                    )
+                    markedAnySlim = true
+                    failedReasons.add("${entity.displayName}: 实时检测到为小米云端缩略图，已禁止移入系统回收站以防联动误删云端")
+                    continue
+                }
+                val liveSize = queryLiveUriSizeBytes(uri)
+                if (liveSize > 0L && entity.sizeBytes > 0L && liveSize < entity.sizeBytes) {
+                    failedReasons.add(
+                        "${entity.displayName}: 本地文件体积已缩小（$liveSize < ${entity.sizeBytes}），可能已被系统优化为缩略图，已禁止移入系统回收站",
+                    )
+                    continue
+                }
+                safe.add(entity)
+            }
+            if (markedAnySlim) {
+                reconciler.reconcile()
+            }
+            safe
+        } else {
+            verifiedLocalEntities
+        }
+
+        if (finalTrashEntities.isEmpty()) {
             resetSyncStatuses(affectedUnifiedIds)
             reconciler.reconcile()
             return DeleteExecutionResult.Blocked(
@@ -1385,7 +1507,7 @@ class SafeDeleteCoordinator(
         }
 
         // Default safe Android 11+ Scoped Storage mode: MediaStore.createTrashRequest in <= 200 chunks.
-        val chunks = verifiedLocalEntities.chunked(MAX_TRASH_REQUEST_BATCH)
+        val chunks = finalTrashEntities.chunked(MAX_TRASH_REQUEST_BATCH)
         val firstChunk = chunks.first()
         val remainingChunks = chunks.drop(1)
         val firstUris = firstChunk.map { Uri.parse(it.contentUri) }
@@ -1514,6 +1636,8 @@ class SafeDeleteCoordinator(
         primaryUnifiedId: String,
         cloudEntities: List<CloudMediaEntity>,
         preservedCopyByCloudId: Map<String, PreservedCopyRef> = emptyMap(),
+        deleteMode: DeleteMode = DeleteMode.CLOUD_ONLY,
+        localAlreadyDeleted: Boolean = false,
         keepOutboxOnZeroSuccess: Boolean = false,
     ): CloudTrashOutcome {
         val targets = cloudEntities.distinctBy { it.cloudFileId }.map { entity ->
@@ -1532,6 +1656,8 @@ class SafeDeleteCoordinator(
             targets = targets.map { PendingCloudTarget(id = it.id, wireType = it.type.wireValue) },
             engineMode = engineName,
             preservedCopyByCloudId = preservedCopyByCloudId,
+            deleteMode = deleteMode.name,
+            localAlreadyDeleted = localAlreadyDeleted,
         )
         val payloadJson = json.encodeToString(PendingCloudDeletePayload.serializer(), payload)
         val opId = db.pendingOperationDao().insert(
@@ -1700,7 +1826,10 @@ class SafeDeleteCoordinator(
                     if (matched.isNotEmpty()) {
                         matched
                     } else {
-                        listOfNotNull(item.primaryLocalId?.let { localDao.getById(it) }?.takeIf { !it.isTrashed })
+                        listOfNotNull(
+                            item.primaryLocalId?.let { localDao.getById(it) }
+                                ?.takeIf { !it.isTrashed && !it.isSlimThumbnail },
+                        )
                     }
                 }
             }
@@ -1737,6 +1866,31 @@ class SafeDeleteCoordinator(
             }
         }
         return entities.values.toList() to unifiedIdByCloudId
+    }
+
+    private fun queryLiveUriSizeBytes(uri: Uri): Long {
+        LocalSlimmer.queryMediaStorePath(context, uri)?.let { path ->
+            val file = File(path)
+            if (file.exists() && file.isFile) {
+                val len = file.length()
+                if (len > 0L) return len
+            }
+        }
+        val afdLen = runCatching {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+        }.getOrNull()
+        if (afdLen != null && afdLen > 0L) return afdLen
+        return runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+            }
+        }.getOrNull() ?: -1L
     }
 
     private fun shouldUseDirectLocalDelete(): Boolean {
@@ -1781,21 +1935,29 @@ class SafeDeleteCoordinator(
         private const val OP_TYPE_DELETE_CLOUD = "DELETE_CLOUD"
         private const val STATE_IN_PROGRESS = "IN_PROGRESS"
         private const val STATE_FAILED = "FAILED"
+        private const val STATE_ABORTED = "ABORTED"
 
         internal fun isPreservedLocalLocation(relativePath: String, bucketName: String): Boolean =
             relativePath.contains(PRESERVED_LOCAL_FOLDER) || bucketName == PRESERVED_LOCAL_FOLDER
 
         internal fun isStockSyncedFolder(relativePath: String, bucketName: String): Boolean {
-            val rel = relativePath.lowercase()
-            val bucket = bucketName.lowercase()
+            val rel = relativePath.trim().replace('\\', '/').lowercase()
+            val bucket = bucketName.trim().lowercase()
             return rel.startsWith("dcim/camera") ||
                 rel.startsWith("dcim/screenshots") ||
                 rel.startsWith("dcim/screenrecorder") ||
                 rel.startsWith("dcim/creative") ||
+                rel.startsWith("pictures/gallery/owner") ||
                 bucket == "camera" ||
                 bucket == "screenshots" ||
+                bucket == "snapshot" ||
                 bucket == "screenrecorder" ||
-                bucket == "creative"
+                bucket == "creative" ||
+                bucket == "相机" ||
+                bucket == "截屏" ||
+                bucket == "录屏" ||
+                bucket == "屏幕录制" ||
+                bucket == "创意"
         }
     }
 }

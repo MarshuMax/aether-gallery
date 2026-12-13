@@ -209,7 +209,9 @@ class GalleryRepositoryImpl(
             db.unifiedMediaDao().observeAll(),
             settingsStore.settings.map { it.selectedBackupBuckets }.distinctUntilChanged(),
         ) { entities, selectedBuckets ->
-            val domainItems = entities.map { it.toDomain() }
+            val domainItems = entities
+                .filterNot { it.displayState == DisplayState.LOCAL_ONLY.name && it.isSlimThumbnail }
+                .map { it.toDomain() }
             domainItems
                 .groupBy { it.bucketName.ifBlank { "未分类" } }
                 .map { (bucket, group) ->
@@ -559,6 +561,7 @@ class GalleryRepositoryImpl(
             settingsStore.update { it.copy(cloudEngineMode = mode, autoBackupEnabled = false) }
             settingsStore.clearCloudSyncCache(mode)
             db.cloudMediaDao().clearAll()
+            db.pendingOperationDao().deleteAll()
             reconciler.reconcile()
             _syncProgress.update {
                 it.copy(
@@ -815,6 +818,7 @@ class GalleryRepositoryImpl(
         var totalFetched = 0
         var completedFullScan = false
         var lastFetchedPage = 0
+        var reachedForegroundPageCapWithMoreNew = false
 
         // Phase 1: Fast foreground delta sync (keeps startup & pull-to-refresh snappy!).
         for (pageNo in 1..GALLERY_FOREGROUND_DELTA_MAX_PAGES) {
@@ -883,6 +887,10 @@ class GalleryRepositoryImpl(
                 completedFullScan = false
                 break
             }
+
+            if (pageNo == GALLERY_FOREGROUND_DELTA_MAX_PAGES && newItemsOnPage > 0 && page.hasMore) {
+                reachedForegroundPageCapWithMoreNew = true
+            }
         }
 
         if (cloudProvider.engineMode != CloudEngineMode.XIAOMI_GALLERY ||
@@ -931,6 +939,7 @@ class GalleryRepositoryImpl(
 
         val resumeStartPage = when {
             needsPeriodicFullReconcile -> lastFetchedPage + 1
+            reachedForegroundPageCapWithMoreNew -> lastFetchedPage + 1
             savedNextPage > 0 -> maxOf(savedNextPage, lastFetchedPage + 1)
             else -> 0
         }
@@ -942,9 +951,10 @@ class GalleryRepositoryImpl(
                     settingsStore.setGalleryBackfillFetchedCount(totalFetched)
                     syncGeneration
                 }
+                reachedForegroundPageCapWithMoreNew -> null
                 else -> persistedReconcileGen
             }
-            val initialFetchedCount = if (needsPeriodicFullReconcile) {
+            val initialFetchedCount = if (needsPeriodicFullReconcile || reachedForegroundPageCapWithMoreNew) {
                 totalFetched
             } else {
                 settingsStore.getGalleryBackfillFetchedCount()
@@ -1311,9 +1321,47 @@ class GalleryRepositoryImpl(
         }
     }
 
+    internal fun isGalleryCloudIndexComplete(): Boolean =
+        settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_GALLERY) > 0L &&
+            settingsStore.getGalleryBackfillNextPage() == 0 &&
+            !_syncProgress.value.isBackfillingCloud
+
+    internal suspend fun ensureCloudIndexReadyForAutoBackup(): Boolean = withContext(Dispatchers.IO) {
+        if (cloudProvider.currentSession() == null) return@withContext false
+        when (cloudProvider.engineMode) {
+            CloudEngineMode.XIAOMI_GALLERY -> isGalleryCloudIndexComplete()
+            CloudEngineMode.XIAOMI_DRIVE -> {
+                val lastSync = settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_DRIVE)
+                val isStale = lastSync <= 0L ||
+                    (System.currentTimeMillis() - lastSync) >= STARTUP_CLOUD_FRESHNESS_MS
+                if (isStale) {
+                    refreshMutex.withLock {
+                        val recheck = settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_DRIVE)
+                        val stillStale = recheck <= 0L ||
+                            (System.currentTimeMillis() - recheck) >= STARTUP_CLOUD_FRESHNESS_MS
+                        if (stillStale && cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE) {
+                            syncCloudIndexInternal()
+                        }
+                    }
+                }
+                settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_DRIVE) > 0L
+            }
+        }
+    }
+
     override suspend fun backupPendingCandidatesNow(): Result<Int> = withContext(Dispatchers.IO) {
         if (cloudProvider.currentSession() == null) {
             return@withContext Result.failure(CloudException.Unauthorized())
+        }
+        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY && !isGalleryCloudIndexComplete()) {
+            return@withContext Result.failure(
+                IllegalStateException("小米云相册全量索引仍在同步中，请等待索引完成后再备份，以防重复上传或顶包"),
+            )
+        }
+        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE && !ensureCloudIndexReadyForAutoBackup()) {
+            return@withContext Result.failure(
+                IllegalStateException("小米云盘索引尚未同步完成，请先刷新云端索引后再备份"),
+            )
         }
         val candidates = getAutoBackupCandidates()
         if (candidates.isEmpty()) {
@@ -1382,6 +1430,19 @@ class GalleryRepositoryImpl(
     ): Result<Int> =
         withContext(Dispatchers.IO) {
             val scope = backupScope() ?: return@withContext Result.failure(CloudException.Unauthorized())
+            if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY && !isGalleryCloudIndexComplete()) {
+                return@withContext Result.failure(
+                    IllegalStateException("小米云相册全量索引仍在同步中，请等待云端索引完成后再上传，以防重复上传或顶包"),
+                )
+            }
+            if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE &&
+                settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_DRIVE) <= 0L &&
+                !ensureCloudIndexReadyForAutoBackup()
+            ) {
+                return@withContext Result.failure(
+                    IllegalStateException("小米云盘索引尚未同步完成，请先刷新云端索引后再上传，以防重复上传或顶包"),
+                )
+            }
             val uniqueIds = unifiedIds.distinct()
             if (uniqueIds.isEmpty()) {
                 return@withContext Result.success(0)
@@ -1581,6 +1642,16 @@ class GalleryRepositoryImpl(
             if (scope != backupScope()) throw kotlinx.coroutines.CancellationException("备份账号或引擎已切换")
         }
         checkUploadScope()
+        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY && !isGalleryCloudIndexComplete()) {
+            db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.IDLE.name, null)
+            throw IllegalStateException("小米云相册全量索引仍在同步中，请等待云端索引完成后再上传，以防重复上传或顶包")
+        }
+        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE &&
+            settingsStore.getLastCloudSyncTimeMs(CloudEngineMode.XIAOMI_DRIVE) <= 0L
+        ) {
+            db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.IDLE.name, null)
+            throw IllegalStateException("小米云盘索引尚未同步完成，请先刷新云端索引后再上传，以防重复上传或顶包")
+        }
         // HARD SAFETY INVARIANT: NEVER upload slim/official thumbnails as new cloud originals!
         if (item.isSlimThumbnail) {
             db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.IDLE.name, null)
@@ -1605,12 +1676,13 @@ class GalleryRepositoryImpl(
         val uriStr = item.localContentUri ?: return@withContext UploadItemOutcome.SKIPPED
         val uri = Uri.parse(uriStr)
 
-        // Pre-upload slim-thumbnail verification guard (catches freshly downloaded official thumbs/videos).
+        // Pre-upload slim-thumbnail verification guard (unconditional, NO size cap, catches all EXIF/MP4 slim files).
         val isVideoItem = item.mediaKind == MediaKind.VIDEO.name
-        val liveSlimSha1 = if (!isVideoItem && item.sizeBytes <= LocalSlimmer.MAX_DETECT_SLIM_FILE_BYTES) {
-            LocalSlimmer.detectSlimSha1(appContext, uri, isVideo = false)
-        } else if (isVideoItem && item.sizeBytes <= LocalSlimmer.MAX_DETECT_SLIM_VIDEO_BYTES) {
-            LocalSlimmer.detectSlimSha1(appContext, uri, isVideo = true)
+        val liveSlimSha1 = if (
+            (!isVideoItem && LocalSlimmer.isExifReadableImage(item.displayName, item.mimeType, item.mediaKind)) ||
+            (isVideoItem && LocalSlimmer.isSlimDetectableVideo(item.displayName, item.mimeType, item.mediaKind))
+        ) {
+            LocalSlimmer.detectSlimSha1(appContext, uri, isVideo = isVideoItem)
         } else {
             null
         }
@@ -1627,24 +1699,50 @@ class GalleryRepositoryImpl(
             return@withContext UploadItemOutcome.SKIPPED_OFFICIAL_THUMBNAIL
         }
 
-        // Ensure SHA-1 is computed before exclusion check and upload.
-        val sha1 = item.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            ?: run {
-                db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.HASHING.name, null)
-                val computed = sha1Hasher.computeSha1ForUri(uri)
-                if (computed != null && item.primaryLocalId != null) {
-                    db.localMediaDao().updateSha1(item.primaryLocalId, computed)
-                }
-                computed
+        // P1-1 + P1-4: Never upload GPS-redacted photos OR videos on API 29+ when neither
+        // MANAGE_EXTERNAL_STORAGE nor ACCESS_MEDIA_LOCATION is granted.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+            val hasMediaLocation = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.ACCESS_MEDIA_LOCATION,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasAllFiles && !hasMediaLocation) {
+                val msg = "缺少「读取媒体位置 (ACCESS_MEDIA_LOCATION)」或「所有文件访问」权限，系统会剥离照片/视频位置信息导致指纹不一致，请授予权限后再上传"
+                db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.FAILED.name, msg)
+                throw IllegalStateException(msg)
             }
+        }
+
+        // P1-4 self-healing unredacted SHA-1 verification:
+        // Always compute live SHA-1 from the unredacted original source before pinning/uploading.
+        // If cached `item.sha1` was computed earlier under GPS redaction (or missing), atomically
+        // heal `local_media` with the true unredacted SHA-1 and re-check `cloud_media` so already-
+        // backed-up originals skip cleanly as ALREADY_BACKED_UP instead of failing pinning.
+        val cachedSha1 = item.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (cachedSha1 == null) {
+            db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.HASHING.name, null)
+        }
+        val sha1 = sha1Hasher.computeUnredactedSha1ForUri(uri)
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.length == 40 }
             ?: run {
                 db.unifiedMediaDao().updateSyncStatus(
                     item.unifiedId,
                     SyncStatus.FAILED.name,
-                    "无法读取本地文件计算校验值",
+                    "无法读取未脱敏本地原文件计算校验值，请确认已授予「读取媒体位置」或「所有文件访问」权限",
                 )
                 return@withContext UploadItemOutcome.FAILED
             }
+        if (localEntity != null && sha1 != cachedSha1) {
+            db.localMediaDao().updateSha1IfUnchangedExact(
+                mediaStoreId = localEntity.mediaStoreId,
+                sizeBytes = localEntity.sizeBytes,
+                dateModifiedSec = localEntity.dateModifiedSec,
+                sha1Lower = sha1,
+            )
+        }
 
         if (respectExclusionList) {
             if (db.uploadExclusionDao().contains(sha1)) {
@@ -1664,18 +1762,54 @@ class GalleryRepositoryImpl(
             return@withContext UploadItemOutcome.ALREADY_BACKED_UP
         }
 
-        // P1-6 hardened pre-upload guard: in Xiaomi Cloud Gallery mode, block uploading an EXIF-less
-        // official thumbnail when a strictly larger CLOUD_ONLY original with identical stem AND
-        // compatible extension family exists (never blocks RAW+JPEG companion .jpg or BOTH items!).
-        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY) {
-            val maxSlimBytes = if (isVideoItem) {
-                ReconcilerEngine.HEURISTIC_THUMB_MAX_VIDEO_BYTES
-            } else {
-                ReconcilerEngine.HEURISTIC_THUMB_MAX_PHOTO_BYTES
+        val activeEngine = cloudProvider.engineMode
+        val localCanonicalBucket = ReconcilerEngine.canonicalBucketKey(item.bucketName)
+        val highEntropyName = LocalSlimmer.hasHighEntropyTimestampedName(item.displayName)
+
+        // P0-5 + P2-7 Anti-"顶包" filename-collision guard (BOTH Gallery and Drive modes):
+        // Never overwrite or shadow an existing active cloud original with a different (or unknown/null) SHA-1!
+        val conflictingCloud = db.cloudMediaDao()
+            .getActiveByFileNameIgnoreCase(item.displayName)
+            .sortedByDescending { it.sizeBytes }
+            .firstOrNull { cloud ->
+                val sameCanonicalBucket = ReconcilerEngine.canonicalBucketKey(cloud.bucketName) == localCanonicalBucket
+                val cloudSha1 = cloud.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                if (cloudSha1 == null) {
+                    return@firstOrNull sameCanonicalBucket
+                }
+                if (cloudSha1 == sha1) return@firstOrNull false
+                sameCanonicalBucket || (activeEngine == CloudEngineMode.XIAOMI_GALLERY && highEntropyName)
             }
+        if (conflictingCloud != null) {
+            val isSmallerCompatGalleryThumb = activeEngine == CloudEngineMode.XIAOMI_GALLERY &&
+                item.sizeBytes < conflictingCloud.sizeBytes &&
+                (
+                    (!isVideoItem && conflictingCloud.mediaKind == MediaKind.VIDEO.name &&
+                        ReconcilerEngine.normalizeExtensionFamily(item.displayName) == "jpg") ||
+                        (item.mediaKind == conflictingCloud.mediaKind &&
+                            ReconcilerEngine.sameExtensionFamily(item.displayName, conflictingCloud.fileName))
+                    )
+            if (isSmallerCompatGalleryThumb) {
+                db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.IDLE.name, null)
+                reconciler.reconcile()
+                return@withContext UploadItemOutcome.SKIPPED_OFFICIAL_THUMBNAIL
+            }
+            db.unifiedMediaDao().updateSyncStatus(
+                unifiedId = item.unifiedId,
+                syncStatus = SyncStatus.CONFLICT.name,
+                lastError = "云端已存在同名不同内容原件，已拦截上传以防覆盖或顶包",
+            )
+            return@withContext UploadItemOutcome.SKIPPED
+        }
+
+        // P1-4 hardened pre-upload guard: in Xiaomi Cloud Gallery mode, block uploading an EXIF-less
+        // official thumbnail when a strictly larger cloud original (CLOUD_ONLY or BOTH) with identical
+        // stem AND compatible extension family exists (no 32 MiB video cap; canonical bucket aliases or
+        // cross-bucket for high-entropy timestamped names; never blocks RAW+JPEG companion .jpg!).
+        if (activeEngine == CloudEngineMode.XIAOMI_GALLERY) {
             val stemLower = ReconcilerEngine.fileNameStemLower(item.displayName)
-            if (stemLower.isNotEmpty() && item.sizeBytes <= maxSlimBytes) {
-                val highEntropyName = LocalSlimmer.hasHighEntropyTimestampedName(item.displayName)
+            val withinSizeScope = isVideoItem || item.sizeBytes <= ReconcilerEngine.HEURISTIC_THUMB_MAX_PHOTO_BYTES
+            if (stemLower.isNotEmpty() && withinSizeScope) {
                 val largerCloudOriginal = db.cloudMediaDao()
                     .getActiveLargerWithStemPrefix(stemPrefix = stemLower, minSizeBytes = item.sizeBytes)
                     .firstOrNull { cloud ->
@@ -1690,12 +1824,9 @@ class GalleryRepositoryImpl(
                             localSizeBytes = item.sizeBytes,
                             cloudSizeBytes = cloud.sizeBytes,
                         )
-                        val sameBucket = cloud.bucketName.equals(item.bucketName, ignoreCase = true)
-                        val stockCrossBucket = highEntropyName &&
-                            ReconcilerEngine.isXiaomiStockOrServerBucket(item.bucketName) &&
-                            ReconcilerEngine.isXiaomiStockOrServerBucket(cloud.bucketName)
-                        val identityMatches = (sameBucket && (highEntropyName || ReconcilerEngine.isCompatibleTimestamp(item.takenTimeMs, cloud.takenTimeMs))) ||
-                            stockCrossBucket
+                        val sameBucket = ReconcilerEngine.canonicalBucketKey(cloud.bucketName) == localCanonicalBucket
+                        val identityMatches = highEntropyName ||
+                            (sameBucket && ReconcilerEngine.isCompatibleTimestamp(item.takenTimeMs, cloud.takenTimeMs))
                         sameStem && kindAndExtCompatible && sizeCompatible && identityMatches
                     }
                 if (largerCloudOriginal != null) {
@@ -1722,7 +1853,6 @@ class GalleryRepositoryImpl(
         }
 
         checkUploadScope()
-        val activeEngine = cloudProvider.engineMode
         val reportFileProgress: (com.midrive.core.micloud.model.CloudUploadProgress) -> Unit = { progress ->
             val totalB = progress.totalBytes.takeIf { it > 0L } ?: item.sizeBytes
             val uploadedB = progress.bytesUploaded.coerceIn(0L, totalB)
@@ -1782,7 +1912,7 @@ class GalleryRepositoryImpl(
                 com.midrive.gallery.rust.AetherNative.isAvailable &&
                 item.sizeBytes <= 8L * 1024L * 1024L
             ) {
-                val pfd = openOriginalOrNormalPfd(uri)
+                val pfd = openUnredactedUploadPfd(uri)
                 if (pfd != null) {
                     pfd.use { fd ->
                         rustProvider.uploadParcelFileDescriptor(
@@ -1793,6 +1923,7 @@ class GalleryRepositoryImpl(
                             localCreateTimeMs = item.takenTimeMs,
                             localModifyTimeMs = localModifyMs,
                             pfd = fd,
+                            precomputedSha1 = sha1,
                             onProgress = reportFileProgress,
                         )
                     }
@@ -1805,8 +1936,8 @@ class GalleryRepositoryImpl(
                         localCreateTimeMs = item.takenTimeMs,
                         localModifyTimeMs = localModifyMs,
                         openStream = {
-                            sha1Hasher.openOriginalOrNormalStream(uri)
-                                ?: throw IOException("无法打开本地文件流：${item.displayName}")
+                            sha1Hasher.openUnredactedOriginalStream(uri)
+                                ?: throw IOException("无法以未脱敏原件模式打开本地文件流：${item.displayName}")
                         },
                         precomputedSha1 = sha1,
                         onProgress = reportFileProgress,
@@ -1821,8 +1952,8 @@ class GalleryRepositoryImpl(
                     localCreateTimeMs = item.takenTimeMs,
                     localModifyTimeMs = localModifyMs,
                     openStream = {
-                        sha1Hasher.openOriginalOrNormalStream(uri)
-                            ?: throw IOException("无法打开本地文件流：${item.displayName}")
+                        sha1Hasher.openUnredactedOriginalStream(uri)
+                            ?: throw IOException("无法以未脱敏原件模式打开本地文件流：${item.displayName}")
                     },
                     precomputedSha1 = sha1,
                     onProgress = reportFileProgress,
@@ -1832,6 +1963,19 @@ class GalleryRepositoryImpl(
             checkUploadScope()
             val uploadedSha1 = uploadResult.sha1.ifBlank { sha1 }.lowercase()
             val uploadedSize = uploadResult.sizeBytes.takeIf { it > 0L } ?: item.sizeBytes
+
+            // Guard against overwriting an existing cloud_media row whose SHA-1 differs from uploadedSha1!
+            val existingByReturnedId = db.cloudMediaDao().getById(uploadResult.fileId)
+            val existingReturnedSha1 = existingByReturnedId?.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (existingReturnedSha1 != null && existingReturnedSha1 != uploadedSha1) {
+                db.unifiedMediaDao().updateSyncStatus(
+                    unifiedId = item.unifiedId,
+                    syncStatus = SyncStatus.CONFLICT.name,
+                    lastError = "云端返回文件 ID(${uploadResult.fileId})与本地原件指纹冲突，已保留原有云端索引",
+                )
+                return@withContext UploadItemOutcome.SKIPPED
+            }
+
             if (localEntity != null && (uploadedSha1 != localEntity.sha1 || uploadedSize != localEntity.sizeBytes)) {
                 db.localMediaDao().updateFileDigestAndSize(
                     mediaStoreId = localEntity.mediaStoreId,
@@ -1921,18 +2065,28 @@ class GalleryRepositoryImpl(
         }
     }
 
-    private fun openOriginalOrNormalPfd(uri: Uri): ParcelFileDescriptor? {
+    /**
+     * P1-4 fail-closed unredacted PFD opener for uploads on API 29+:
+     * Tries `MediaStore.setRequireOriginal(uri)` (when `ACCESS_MEDIA_LOCATION` is granted) or
+     * direct disk open (when `MANAGE_EXTERNAL_STORAGE` is granted), and returns `null` rather than
+     * silently falling back to a GPS-redacted `contentResolver.openFileDescriptor(uri, "r")`!
+     */
+    private fun openUnredactedUploadPfd(uri: Uri): ParcelFileDescriptor? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        }
         val hasMediaLocation = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.ACCESS_MEDIA_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
         if (hasMediaLocation) {
             val originalUri = runCatching { MediaStore.setRequireOriginal(uri) }.getOrNull()
-            if (originalUri != null && originalUri != uri) {
+            if (originalUri != null) {
                 runCatching { contentResolver.openFileDescriptor(originalUri, "r") }.getOrNull()?.let { return it }
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
-            // R2-NEW-2: Avoid Android FUSE GPS EXIF redaction when MANAGE_EXTERNAL_STORAGE is granted.
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+            // Avoid Android FUSE GPS EXIF / ISO-6709 redaction when MANAGE_EXTERNAL_STORAGE is granted.
             LocalSlimmer.queryMediaStorePath(appContext, uri)?.let { path ->
                 val diskFile = File(path)
                 if (diskFile.exists() && diskFile.isFile && diskFile.canRead()) {
@@ -1942,7 +2096,7 @@ class GalleryRepositoryImpl(
                 }
             }
         }
-        return runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        return null
     }
 
     override suspend fun downloadCloudItemToLocal(unifiedId: String): Result<String> =
@@ -2122,6 +2276,19 @@ class GalleryRepositoryImpl(
                                 contentResolver.openAssetFileDescriptor(existingUri, "r")?.use { it.length }
                             }.getOrNull()
                             ?: -1L
+                        val strictSlimHeaderMatches = if (!isVideo) {
+                            LocalSlimmer.hasStrictExtSlimSha1(
+                                context = appContext,
+                                uri = existingUri,
+                                expectedSha1 = expectedSha1,
+                            )
+                        } else {
+                            LocalSlimmer.detectSlimSha1(
+                                context = appContext,
+                                uri = existingUri,
+                                isVideo = true,
+                            ) == expectedSha1
+                        }
                         val canOverwriteInPlace = existingRow != null &&
                             existingRow.isSlimThumbnail &&
                             !SafeDeleteCoordinator.isPreservedLocalLocation(existingRow.relativePath, existingRow.bucketName) &&
@@ -2129,11 +2296,7 @@ class GalleryRepositoryImpl(
                             liveExistingSize == existingRow.sizeBytes &&
                             existingRow.mediaKind == entity.mediaKind &&
                             sameExtensionFamily(existingRow.displayName, entity.displayName) &&
-                            LocalSlimmer.detectSlimSha1(
-                                context = appContext,
-                                uri = existingUri,
-                                isVideo = isVideo,
-                            ) == expectedSha1
+                            strictSlimHeaderMatches
                         if (canOverwriteInPlace) {
                             val restoredInPlace = LocalSlimmer.restoreOriginalInPlace(
                                 context = appContext,
@@ -2183,35 +2346,41 @@ class GalleryRepositoryImpl(
                         "$baseDir/MiDriveGallery/$cleanBucket/"
                     }
 
-                    // Only overwrite an existing canonical file IN-PLACE if we positively verify
-                    // it is an official slim thumbnail carrying the exact matching original SHA-1!
-                    if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY && !expectedSha1.isNullOrEmpty()) {
+                    // P2-9: Only overwrite an existing canonical file IN-PLACE if it is NOT in a preserved
+                    // local folder AND we positively verify it is an official slim thumbnail carrying the
+                    // exact matching original SHA-1! Wait for MediaScanner completion (bounded 3s) before
+                    // rescanning MediaStore so SIZE isn't read stale.
+                    if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY &&
+                        !expectedSha1.isNullOrEmpty() &&
+                        !SafeDeleteCoordinator.isPreservedLocalLocation(relativePath, entity.bucketName)
+                    ) {
                         val existingThumbFile = File(
                             Environment.getExternalStorageDirectory(),
                             "$relativePath${entity.displayName}",
                         )
+                        val strictCanonicalSlimMatches = if (!isVideo) {
+                            LocalSlimmer.hasStrictExtSlimSha1(
+                                context = appContext,
+                                uri = Uri.fromFile(existingThumbFile),
+                                expectedSha1 = expectedSha1,
+                            )
+                        } else {
+                            com.midrive.gallery.rust.AetherNative.detectSlimSha1Path(existingThumbFile.absolutePath) == expectedSha1
+                        }
                         val verifiedMatchingSlimThumb = existingThumbFile.exists() &&
                             existingThumbFile.isFile &&
                             existingThumbFile.length() < tempFile.length() &&
-                            (
-                                com.midrive.gallery.rust.AetherNative.detectSlimSha1Path(existingThumbFile.absolutePath) == expectedSha1 ||
-                                    (
-                                        !isVideo &&
-                                            LocalSlimmer.detectSlimSha1(
-                                                context = appContext,
-                                                uri = Uri.fromFile(existingThumbFile),
-                                                isVideo = false,
-                                            ) == expectedSha1
-                                        )
-                                )
+                            strictCanonicalSlimMatches
                         if (verifiedMatchingSlimThumb &&
                             LocalSlimmer.restoreOriginalAtDiskPath(
                                 context = appContext,
                                 targetFile = existingThumbFile,
                                 downloadedOriginalFile = tempFile,
                                 mimeType = entity.mimeType,
+                                notifyMediaScanner = false,
                             )
                         ) {
+                            awaitMediaScannerScan(existingThumbFile.absolutePath, entity.mimeType)
                             mediaStoreScanner.scan()
                             reconciler.reconcile()
                             downloadCompletedMessage = entity.displayName
@@ -2335,6 +2504,28 @@ class GalleryRepositoryImpl(
                 }
             }
         }
+
+    private suspend fun awaitMediaScannerScan(
+        path: String,
+        mimeType: String,
+        timeoutMs: Long = 3_000L,
+    ) {
+        val deferred = kotlinx.coroutines.CompletableDeferred<Unit>()
+        runCatching {
+            android.media.MediaScannerConnection.scanFile(
+                appContext,
+                arrayOf(path),
+                arrayOf(mimeType.ifBlank { "image/jpeg" }),
+            ) { _, _ ->
+                deferred.complete(Unit)
+            }
+        }.onFailure {
+            deferred.complete(Unit)
+        }
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            deferred.await()
+        }
+    }
 
     private fun queryMediaStoreDateModifiedSec(uri: Uri): Long? = runCatching {
         contentResolver.query(
@@ -2580,6 +2771,6 @@ class GalleryRepositoryImpl(
         private const val MAX_CLOUD_SCAN_DEPTH = 4
         private const val SQL_IN_CHUNK_SIZE = 500
         private const val DOWNLOAD_COPY_BUFFER_BYTES = 256 * 1024
-        private const val SLIM_SCAN_SCHEMA_VERSION = 2
+        private const val SLIM_SCAN_SCHEMA_VERSION = 3
     }
 }

@@ -656,6 +656,23 @@ class MiCloudGalleryClient(
             throw CloudException.InvalidName("文件名不能为空")
         }
 
+        // Compute whole-file SHA-1 and 4 MiB per-block SHA-1 & MD5 in a single streaming pass
+        // BEFORE making any HTTP request so size/SHA-1 drift aborts cleanly with zero network traffic.
+        val hashSummary = uploader.computeHashes(openStream, sizeBytes, precomputedSha1)
+        val wholeSha1 = hashSummary.wholeSha1
+        val blocks = hashSummary.blocks
+        val expectedSha1Norm = precomputedSha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (expectedSha1Norm != null && !wholeSha1.equals(expectedSha1Norm, ignoreCase = true)) {
+            throw CloudException.StorageError(
+                "待上传文件内容已变化（SHA-1 不一致：预期 $expectedSha1Norm，实际 $wholeSha1），已中止上传以防顶包",
+            )
+        }
+        if (sizeBytes > 0L && hashSummary.totalSize != sizeBytes) {
+            throw CloudException.StorageError(
+                "待上传文件大小已变化（预期 $sizeBytes 字节，实际 ${hashSummary.totalSize} 字节），已中止上传以防顶包",
+            )
+        }
+
         val session = acquireSessionForRequest(allowKeepAliveCheck = true)
         ensurePrepared(session)
 
@@ -664,11 +681,6 @@ class MiCloudGalleryClient(
         } else {
             MiDriveNameRules.sanitizeFileName(fileName)
         }
-
-        // Compute whole-file SHA-1 and 4 MiB per-block SHA-1 & MD5 in a single streaming pass.
-        val hashSummary = uploader.computeHashes(openStream, sizeBytes)
-        val wholeSha1 = hashSummary.wholeSha1
-        val blocks = hashSummary.blocks
 
         val groupId = if (parentId == CloudStorageProvider.ROOT_FOLDER_ID || parentId.isBlank()) {
             CAMERA_ALBUM_ID
@@ -728,9 +740,22 @@ class MiCloudGalleryClient(
             ?: createData.booleanOrNull("exists")
 
         if (explicitExists == true) {
-            val contentStatus = createData.objectOrNull("content")?.stringOrNull("status")?.lowercase()
+            val contentObj = createData.objectOrNull("content")
+            val contentStatus = contentObj?.stringOrNull("status")?.lowercase()
             if (contentStatus == "deleted" || contentStatus == "purged" || contentStatus == "trash") {
                 throw CloudException.StorageError("云相册秒传返回异常状态 (status=$contentStatus)，已拦截")
+            }
+            val returnedSha1 = contentObj?.stringOrNull("sha1")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (returnedSha1 != null && !returnedSha1.equals(wholeSha1, ignoreCase = true)) {
+                throw CloudException.StorageError(
+                    "云相册秒传返回 SHA-1 不一致（本地 $wholeSha1，云端 $returnedSha1），已拦截以防顶包",
+                )
+            }
+            val returnedSize = contentObj?.longOrNull("size")
+            if (returnedSize != null && returnedSize > 0L && returnedSize != hashSummary.totalSize) {
+                throw CloudException.StorageError(
+                    "云相册秒传返回大小不一致（本地 ${hashSummary.totalSize}，云端 $returnedSize），已拦截以防顶包",
+                )
             }
             onProgress?.invoke(
                 CloudUploadProgress(

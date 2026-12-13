@@ -535,17 +535,19 @@ fun ViewerScreen(
                                     )
                                 }
                                 DisplayState.LOCAL_ONLY -> {
-                                    HyperOsCapsuleAction(
-                                        icon = Icons.Rounded.CloudUpload,
-                                        label = "上传云端",
-                                        tint = Color(0xFF60A5FA),
-                                        enabled = !isActionBusy && !isAnyDownloading,
-                                        onClick = {
-                                            showMorePopup = false
-                                            viewModel.uploadToCloud(item)
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                    if (!item.isSlimThumbnail) {
+                                        HyperOsCapsuleAction(
+                                            icon = Icons.Rounded.CloudUpload,
+                                            label = "上传云端",
+                                            tint = Color(0xFF60A5FA),
+                                            enabled = !isActionBusy && !isAnyDownloading,
+                                            onClick = {
+                                                showMorePopup = false
+                                                viewModel.uploadToCloud(item)
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                                 DisplayState.BOTH -> {
                                     HyperOsCapsuleAction(
@@ -775,7 +777,7 @@ private fun HyperOsMorePopupMenu(
                 )
             }
 
-            if (item.displayState == DisplayState.LOCAL_ONLY) {
+            if (item.displayState == DisplayState.LOCAL_ONLY && !item.isSlimThumbnail) {
                 HorizontalDivider(
                     color = dividerColor,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
@@ -1024,9 +1026,11 @@ private fun CloudVideoPlayerPage(
     var isBuffering by remember(item.unifiedId) { mutableStateOf(true) }
     var playbackError by remember(item.unifiedId) { mutableStateOf<String?>(null) }
 
-    val isCloudStream = item.displayState == DisplayState.CLOUD_ONLY ||
-        item.isSlimThumbnail ||
-        item.localContentUri.isNullOrBlank()
+    val isCloudStream = !item.primaryCloudId.isNullOrBlank() && (
+        item.displayState == DisplayState.CLOUD_ONLY ||
+            item.isSlimThumbnail ||
+            item.localContentUri.isNullOrBlank()
+        )
     val videoUri = remember(item.localContentUri, item.primaryCloudId, isCloudStream) {
         when {
             !isCloudStream && !item.localContentUri.isNullOrBlank() -> Uri.parse(item.localContentUri)

@@ -8,6 +8,7 @@ import com.midrive.core.micloud.internal.executeCancellable
 import com.midrive.core.micloud.internal.executeWithRetry
 import com.midrive.core.micloud.internal.idOrNull
 import com.midrive.core.micloud.internal.intOrNull
+import com.midrive.core.micloud.internal.longOrNull
 import com.midrive.core.micloud.internal.objectOrNull
 import com.midrive.core.micloud.internal.parseSafeHttpUrl
 import com.midrive.core.micloud.internal.stringOrNull
@@ -101,9 +102,21 @@ class MiKssUploader(
         }
 
         // Pass 1: Compute whole-file SHA-1 + per-4MiB-block SHA-1 & MD5 in a single streaming pass
-        val hashSummary = computeHashes(openStream, sizeBytes)
+        // and verify against declared sizeBytes & precomputedSha1 BEFORE sending any HTTP request!
+        val hashSummary = computeHashes(openStream, sizeBytes, precomputedSha1)
         val wholeSha1 = hashSummary.wholeSha1
         val blocks = hashSummary.blocks
+        val expectedSha1Norm = precomputedSha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (expectedSha1Norm != null && !wholeSha1.equals(expectedSha1Norm, ignoreCase = true)) {
+            throw CloudException.StorageError(
+                "待上传文件内容已变化（SHA-1 不一致：预期 $expectedSha1Norm，实际 $wholeSha1），已中止上传以防顶包",
+            )
+        }
+        if (sizeBytes > 0L && hashSummary.totalSize != sizeBytes) {
+            throw CloudException.StorageError(
+                "待上传文件大小已变化（预期 $sizeBytes 字节，实际 ${hashSummary.totalSize} 字节），已中止上传以防顶包",
+            )
+        }
 
         // Step 2: POST /drive/v2/user/files/create
         val dataJson = buildJsonObject {
@@ -148,6 +161,30 @@ class MiKssUploader(
         if (createData.booleanOrNull("exists") == true) {
             val existingFileId = createData.idOrNull("id")?.takeIf { it.isNotBlank() }
                 ?: throw CloudException.StorageError("秒传响应缺少文件 ID")
+            val isDeletedFlag = createData.booleanOrNull("deleted") == true ||
+                createData.booleanOrNull("inTrash") == true
+            val statusLower = createData.stringOrNull("status")?.trim()?.lowercase()
+            val isDeletedStatus = statusLower == "deleted" ||
+                statusLower == "trashed" ||
+                statusLower == "trash" ||
+                statusLower == "purged"
+            if (isDeletedFlag || isDeletedStatus) {
+                throw CloudException.StorageError(
+                    "云盘秒传返回已删除/回收站记录 (deleted=$isDeletedFlag, status=$statusLower)，已拦截",
+                )
+            }
+            val returnedSha1 = createData.stringOrNull("sha1")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (returnedSha1 != null && !returnedSha1.equals(wholeSha1, ignoreCase = true)) {
+                throw CloudException.StorageError(
+                    "云盘秒传返回 SHA-1 不一致（本地 $wholeSha1，云端 $returnedSha1），已拦截以防顶包",
+                )
+            }
+            val returnedSize = createData.longOrNull("size")
+            if (returnedSize != null && returnedSize > 0L && returnedSize != hashSummary.totalSize) {
+                throw CloudException.StorageError(
+                    "云盘秒传返回大小不一致（本地 ${hashSummary.totalSize}，云端 $returnedSize），已拦截以防顶包",
+                )
+            }
             onProgress?.invoke(
                 CloudUploadProgress(
                     bytesUploaded = sizeBytes,
@@ -243,6 +280,7 @@ class MiKssUploader(
     internal suspend fun computeHashes(
         openStream: () -> InputStream,
         expectedSize: Long,
+        expectedSha1: String? = null,
     ): FileHashSummary = withContext(Dispatchers.IO) {
         val fileSha1 = MessageDigest.getInstance("SHA-1")
         val blockSha1 = MessageDigest.getInstance("SHA-1")
@@ -294,17 +332,23 @@ class MiKssUploader(
         }
 
         if (totalRead <= 0L) {
-            throw CloudException.InvalidParams("文件内容为空，无法上传", 10008)
+            throw CloudException.StorageError("文件内容为空，无法上传")
         }
-        if (totalRead != expectedSize) {
-            throw CloudException.InvalidParams(
-                "实际流大小($totalRead)与声明大小($expectedSize)不一致",
-                10008,
+        if (expectedSize > 0L && totalRead != expectedSize) {
+            throw CloudException.StorageError(
+                "实际流大小($totalRead)与声明大小($expectedSize)不一致，已中止上传以防顶包",
+            )
+        }
+        val wholeSha1 = fileSha1.digest().toLowerHex()
+        val expectedSha1Norm = expectedSha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (expectedSha1Norm != null && !wholeSha1.equals(expectedSha1Norm, ignoreCase = true)) {
+            throw CloudException.StorageError(
+                "待上传文件内容指纹不一致（预期 $expectedSha1Norm，实际 $wholeSha1），已中止上传以防顶包",
             )
         }
 
         FileHashSummary(
-            wholeSha1 = fileSha1.digest().toLowerHex(),
+            wholeSha1 = wholeSha1,
             totalSize = totalRead,
             blocks = blocks,
         )

@@ -85,12 +85,17 @@ interface LocalMediaDao {
                     live.sizeBytes == normalizedRow.sizeBytes &&
                     live.dateModifiedSec == normalizedRow.dateModifiedSec -> {
                     val liveSha1 = live.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    val mergedSha1 = when {
+                        normalizedRow.isSlimThumbnail && normalizedRow.sha1 != null -> normalizedRow.sha1
+                        live.isSlimThumbnail && liveSha1 != null -> liveSha1
+                        else -> normalizedRow.sha1 ?: liveSha1
+                    }
                     normalizedRow.copy(
-                        sha1 = normalizedRow.sha1 ?: liveSha1,
+                        sha1 = mergedSha1,
                         isSlimThumbnail = normalizedRow.isSlimThumbnail || live.isSlimThumbnail,
                         isMotionPhoto = if (live.microVideoOffset != null) live.isMotionPhoto else normalizedRow.isMotionPhoto,
                         microVideoOffset = normalizedRow.microVideoOffset ?: live.microVideoOffset,
-                        isTrashed = live.isTrashed,
+                        isTrashed = false,
                     )
                 }
                 else -> normalizedRow
@@ -233,12 +238,6 @@ interface CloudMediaDao {
         WHERE c.isInTrash = 0
           AND c.sizeBytes > :minSizeBytes
           AND LOWER(c.fileName) LIKE :escapedLowerPrefix || '%' ESCAPE '\'
-          AND (
-              c.sha1 IS NULL OR c.sha1 = '' OR NOT EXISTS (
-                  SELECT 1 FROM local_media l
-                  WHERE l.isTrashed = 0 AND l.isSlimThumbnail = 0 AND l.sha1 = c.sha1
-              )
-          )
         ORDER BY c.sizeBytes DESC
         """,
     )
@@ -246,6 +245,9 @@ interface CloudMediaDao {
         escapedLowerPrefix: String,
         minSizeBytes: Long,
     ): List<CloudMediaEntity>
+
+    @Query("SELECT * FROM cloud_media WHERE isInTrash = 0 AND LOWER(fileName) = LOWER(:fileName)")
+    suspend fun getActiveByFileNameIgnoreCase(fileName: String): List<CloudMediaEntity>
 
     suspend fun getActiveLargerWithStemPrefix(stemPrefix: String, minSizeBytes: Long): List<CloudMediaEntity> {
         val escaped = stemPrefix
@@ -296,23 +298,45 @@ interface UnifiedMediaDao {
             COALESCE(SUM(CASE WHEN displayState = 'BOTH' THEN 1 ELSE 0 END), 0) AS bothCount,
             COALESCE(SUM(CASE WHEN displayState = 'BOTH' THEN sizeBytes ELSE 0 END), 0) AS releasableLocalBytes
         FROM unified_media
+        WHERE (displayState != 'LOCAL_ONLY' OR isSlimThumbnail = 0)
         """,
     )
     fun observeCounts(): Flow<MediaCountsTuple>
 
-    @Query("SELECT * FROM unified_media ORDER BY takenTimeMs DESC, unifiedId DESC")
+    @Query(
+        """
+        SELECT * FROM unified_media
+        WHERE (displayState != 'LOCAL_ONLY' OR isSlimThumbnail = 0)
+        ORDER BY takenTimeMs DESC, unifiedId DESC
+        """,
+    )
     fun observeAll(): Flow<List<UnifiedMediaEntity>>
 
-    @Query("SELECT * FROM unified_media WHERE displayState = :displayState ORDER BY takenTimeMs DESC, unifiedId DESC")
+    @Query(
+        """
+        SELECT * FROM unified_media
+        WHERE displayState = :displayState
+          AND (displayState != 'LOCAL_ONLY' OR isSlimThumbnail = 0)
+        ORDER BY takenTimeMs DESC, unifiedId DESC
+        """,
+    )
     fun observeByDisplayState(displayState: String): Flow<List<UnifiedMediaEntity>>
 
-    @Query("SELECT * FROM unified_media WHERE bucketName = :bucketName ORDER BY takenTimeMs DESC, unifiedId DESC")
+    @Query(
+        """
+        SELECT * FROM unified_media
+        WHERE bucketName = :bucketName
+          AND (displayState != 'LOCAL_ONLY' OR isSlimThumbnail = 0)
+        ORDER BY takenTimeMs DESC, unifiedId DESC
+        """,
+    )
     fun observeByBucket(bucketName: String): Flow<List<UnifiedMediaEntity>>
 
     @Query(
         """
         SELECT * FROM unified_media
         WHERE bucketName = :bucketName AND displayState = :displayState
+          AND (displayState != 'LOCAL_ONLY' OR isSlimThumbnail = 0)
         ORDER BY takenTimeMs DESC, unifiedId DESC
         """,
     )
@@ -432,7 +456,7 @@ interface UnifiedMediaDao {
 @Dao
 interface PendingOperationDao {
 
-    @Query("SELECT COUNT(*) FROM pending_operations WHERE state != 'COMPLETED'")
+    @Query("SELECT COUNT(*) FROM pending_operations WHERE state NOT IN ('COMPLETED', 'ABORTED')")
     fun observeActiveCount(): Flow<Int>
 
     @Query(

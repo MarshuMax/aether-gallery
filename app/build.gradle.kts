@@ -11,6 +11,7 @@ val previewInstall = providers.gradleProperty("aetherPreview").orNull == "true"
 android {
     namespace = "com.midrive.gallery"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.midrive.gallery"

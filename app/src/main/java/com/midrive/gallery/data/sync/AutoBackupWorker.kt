@@ -101,6 +101,12 @@ class AutoBackupWorker(
             // Refresh local index and SHA-1 digests so already-backed-up items are matched first.
             repository.scanLocalAndHashForAutoBackup()
 
+            // P0-2: Gate AutoBackup on complete cloud index so unindexed cloud originals are never duplicated or shadowed.
+            if (!repository.ensureCloudIndexReadyForAutoBackup()) {
+                workSuccessOrRetry = true
+                return Result.retry()
+            }
+
             val candidates = repository.getAutoBackupCandidates()
             if (candidates.isEmpty()) {
                 workSuccessOrRetry = true
@@ -141,14 +147,16 @@ class AutoBackupWorker(
                 }
 
                 try {
-                    repository.uploadLocalUnifiedItemSerialized(
+                    val outcome = repository.uploadLocalUnifiedItemSerialized(
                         scope = scope,
                         item = item,
                         respectExclusionList = true,
                         folderIdCache = folderCache,
                         suppressProgressNotification = usingForegroundFgs,
                     )
-                    completed++
+                    if (outcome == UploadItemOutcome.UPLOADED || outcome == UploadItemOutcome.ALREADY_BACKED_UP) {
+                        completed++
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: CloudException.Unauthorized) {

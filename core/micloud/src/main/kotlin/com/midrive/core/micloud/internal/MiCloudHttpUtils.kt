@@ -215,12 +215,10 @@ private fun isRetryableNetworkFailure(error: Throwable, isIdempotent: Boolean): 
     if (root is UnknownHostException || root is ConnectException || root is NoRouteToHostException) {
         return true
     }
+    // P1-5: Non-idempotent requests (e.g. POST upload/delete/commit) may ONLY retry pre-send
+    // DNS/connect failures, NEVER post-send connection aborts/resets/broken pipes!
     if (!isIdempotent) {
-        val msg = (root.message ?: error.message).orEmpty().lowercase()
-        return msg.contains("software caused connection abort") ||
-            msg.contains("os error 103") ||
-            msg.contains("broken pipe") ||
-            msg.contains("connection reset")
+        return false
     }
     if (root is SocketException || root is EOFException || root is SocketTimeoutException) {
         return true

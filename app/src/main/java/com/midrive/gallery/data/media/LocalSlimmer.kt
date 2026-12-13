@@ -12,9 +12,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.midrive.gallery.data.local.db.LocalMediaEntity
 import com.midrive.gallery.domain.MediaKind
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -127,10 +127,14 @@ object LocalSlimmer {
             mime == "image/webp" ||
             mime == "image/heic" ||
             mime == "image/heif" ||
+            mime == "image/avif" ||
+            name.endsWith(".jpe") ||
+            name.endsWith(".jfif") ||
             name.endsWith(".png") ||
             name.endsWith(".webp") ||
             name.endsWith(".heic") ||
-            name.endsWith(".heif")
+            name.endsWith(".heif") ||
+            name.endsWith(".avif")
     }
 
     fun isSlimDetectableVideo(displayName: String, mimeType: String, mediaKind: String): Boolean {
@@ -139,9 +143,12 @@ object LocalSlimmer {
         val name = displayName.lowercase()
         return mime == "video/mp4" ||
             mime == "video/quicktime" ||
+            mime == "video/3gpp" ||
+            mime == "video/x-m4v" ||
             name.endsWith(".mp4") ||
             name.endsWith(".m4v") ||
-            name.endsWith(".mov")
+            name.endsWith(".mov") ||
+            name.endsWith(".3gp")
     }
 
     /**
@@ -154,22 +161,35 @@ object LocalSlimmer {
     }
 
     /**
-     * Parses Xiaomi Gallery's `UserCommentData` JSON (raw UTF-8 or Base64-encoded JSON containing
-     * both `"sha1"` and `"ext"`) from an EXIF `UserComment` attribute and returns the validated
-     * 40-char lowercase SHA-1. Bare 40-hex strings are intentionally rejected so non-Xiaomi EXIF
-     * comments can never misclassify a full-resolution photo as a slim thumbnail.
+     * Parses Xiaomi Gallery's `UserCommentData` JSON (raw UTF-8 or Base64-encoded JSON whose keys
+     * are strictly within `{"sha1", "ext"}`) from an EXIF `UserComment` attribute and returns the
+     * validated 40-char lowercase SHA-1. Accepts both `{"sha1":"..."}` and `{"ext":"...","sha1":"..."}`
+     * matching Rust native detection, while rejecting bare 40-hex strings, unrelated JSON keys, and
+     * invalid `"ext"` values.
      */
-    fun parseXiaomiSlimSha1(userComment: String?): String? {
+    fun parseXiaomiSlimSha1(userComment: String?): String? =
+        parseXiaomiSlimSha1Internal(userComment, requireExt = false)
+
+    /**
+     * Strict variant used exclusively before destructive in-place original restoration on photos:
+     * requires BOTH a valid non-empty `"ext"` AND a valid 40-char lowercase `"sha1"`.
+     */
+    fun parseXiaomiSlimSha1Strict(userComment: String?): String? =
+        parseXiaomiSlimSha1Internal(userComment, requireExt = true)
+
+    private fun parseXiaomiSlimSha1Internal(userComment: String?, requireExt: Boolean): String? {
         if (userComment.isNullOrBlank()) return null
         val cleaned = userComment
             .replace("\u0000", "")
+            .trim()
             .removePrefix("ASCII")
+            .removePrefix("UNICODE")
             .trim()
         if (cleaned.isEmpty()) return null
 
         val directJson = extractJsonSubstring(cleaned)
         if (directJson != null) {
-            parseSha1FromJson(directJson)?.let { return it }
+            parseSha1FromJson(directJson, requireExt)?.let { return it }
         }
 
         // Xiaomi UserCommentData also supports Base64-encoded JSON payloads.
@@ -178,9 +198,33 @@ object LocalSlimmer {
         }.getOrNull()
         val decodedJson = decoded?.let { extractJsonSubstring(it) }
         if (decodedJson != null) {
-            parseSha1FromJson(decodedJson)?.let { return it }
+            parseSha1FromJson(decodedJson, requireExt)?.let { return it }
         }
         return null
+    }
+
+    /**
+     * Strictly verifies via AndroidX [ExifInterface] that a photo carries Xiaomi's full
+     * `UserCommentData` JSON with BOTH a valid non-empty `"ext"` and `"sha1" == expectedSha1`.
+     * Used to gate in-place overwrite during "下载原图" so a local photo carrying only `{"sha1":"..."}`
+     * is never destructively overwritten in-place.
+     */
+    fun hasStrictExtSlimSha1(context: Context, uri: Uri, expectedSha1: String): Boolean {
+        val target = expectedSha1.trim().lowercase()
+        if (!SHA1_HEX_REGEX.matches(target)) return false
+        return try {
+            val userComment = if (uri.scheme == "file") {
+                val path = uri.path ?: return false
+                ExifInterface(path).getAttribute(ExifInterface.TAG_USER_COMMENT)
+            } else {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttribute(ExifInterface.TAG_USER_COMMENT)
+                }
+            }
+            parseXiaomiSlimSha1Strict(userComment) == target
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -625,6 +669,7 @@ object LocalSlimmer {
         targetFile: File,
         downloadedOriginalFile: File,
         mimeType: String,
+        notifyMediaScanner: Boolean = true,
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !Environment.isExternalStorageManager()) {
             return false
@@ -646,12 +691,14 @@ object LocalSlimmer {
             if (!replaced) {
                 return false
             }
-            MediaScannerConnection.scanFile(
-                context.applicationContext,
-                arrayOf(targetFile.absolutePath),
-                arrayOf(mimeType.ifBlank { "image/jpeg" }),
-                null,
-            )
+            if (notifyMediaScanner) {
+                MediaScannerConnection.scanFile(
+                    context.applicationContext,
+                    arrayOf(targetFile.absolutePath),
+                    arrayOf(mimeType.ifBlank { "image/jpeg" }),
+                    null,
+                )
+            }
             true
         } catch (_: Throwable) {
             false
@@ -823,16 +870,33 @@ object LocalSlimmer {
         return raw.substring(start, end + 1)
     }
 
-    private fun parseSha1FromJson(jsonStr: String): String? {
+    private fun parseSha1FromJson(jsonStr: String, requireExt: Boolean = false): String? {
         val obj = runCatching {
             jsonParser.parseToJsonElement(jsonStr) as? JsonObject
         }.getOrNull() ?: return null
-        val ext = (obj["ext"] as? JsonPrimitive)?.contentOrNull?.trim()
-            ?.takeIf { it.isNotEmpty() && it.length <= 16 }
-            ?: return null
-        if (ext.any { it.isWhitespace() || it == '/' || it == '\\' }) return null
-        val sha1 = (obj["sha1"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
-            ?: return null
-        return sha1.takeIf { SHA1_HEX_REGEX.matches(it) }
+        if (obj.keys.any { it != "sha1" && it != "ext" }) return null
+
+        val sha1Elem = obj["sha1"] as? JsonPrimitive ?: return null
+        if (!sha1Elem.isString) return null
+        val sha1 = sha1Elem.content.trim().lowercase()
+        if (!SHA1_HEX_REGEX.matches(sha1)) return null
+
+        val hasExtKey = obj.containsKey("ext")
+        val extElem = obj["ext"]
+        if (!hasExtKey || extElem == null || extElem is JsonNull) {
+            if (requireExt) return null
+            return sha1
+        }
+        val extPrim = extElem as? JsonPrimitive ?: return null
+        if (!extPrim.isString) return null
+        val trimmedExt = extPrim.content.trim()
+        if (trimmedExt.isEmpty()) {
+            if (requireExt) return null
+            return sha1
+        }
+        if (trimmedExt.length > 16 || trimmedExt.any { it.isWhitespace() || it == '/' || it == '\\' }) {
+            return null
+        }
+        return sha1
     }
 }

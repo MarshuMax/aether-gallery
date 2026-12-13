@@ -978,6 +978,134 @@ class MiCloudDriveClientTest {
         assertNull("Cross-host 302 redirect must strip Cookie header", externalReq.getHeader("Cookie"))
     }
 
+    @Test
+    fun `uploadFile rejects precomputedSha1 and sizeBytes mismatch before any HTTP request`() = runTest {
+        val payload = "drive original media bytes".toByteArray(Charsets.UTF_8)
+        val wrongSha1 = "1".repeat(40)
+
+        try {
+            driveClient.uploadFile(
+                parentId = "202",
+                fileName = "IMG_DRIVE_MISMATCH.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000000000L,
+                localModifyTimeMs = 1700000000000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = wrongSha1,
+            )
+            fail("Expected StorageError on Drive precomputedSha1 mismatch")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+        assertEquals("No HTTP request may fire on SHA-1 mismatch", 0, iMiServer.requestCount)
+        assertEquals(0, kssServer.requestCount)
+
+        try {
+            driveClient.uploadFile(
+                parentId = "202",
+                fileName = "IMG_DRIVE_SIZE_DRIFT.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong() + 50L,
+                localCreateTimeMs = 1700000000000L,
+                localModifyTimeMs = 1700000000000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = sha1Hex(payload),
+            )
+            fail("Expected StorageError on Drive sizeBytes mismatch")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+        assertEquals("No HTTP request may fire on size mismatch", 0, iMiServer.requestCount)
+        assertEquals(0, kssServer.requestCount)
+    }
+
+    @Test
+    fun `uploadFile rapid dedup rejects deleted or trashed Drive records`() = runTest {
+        val payload = "drive rapid dedup deleted guard".toByteArray(Charsets.UTF_8)
+        val expectedSha1 = sha1Hex(payload)
+
+        // Case 1: deleted = true
+        iMiServer.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"code":0,"data":{"exists":true,"id":"777888111","deleted":true,"sha1":"$expectedSha1"}}"""),
+        )
+        try {
+            driveClient.uploadFile(
+                parentId = "202",
+                fileName = "deleted_rapid.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000000000L,
+                localModifyTimeMs = 1700000000000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = expectedSha1,
+            )
+            fail("Expected StorageError when Drive rapid-dedup returns deleted=true")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+
+        // Case 2: status = "trashed"
+        iMiServer.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"code":0,"data":{"exists":true,"id":"777888222","status":"trashed","sha1":"$expectedSha1"}}"""),
+        )
+        try {
+            driveClient.uploadFile(
+                parentId = "202",
+                fileName = "trashed_rapid.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000000000L,
+                localModifyTimeMs = 1700000000000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = expectedSha1,
+            )
+            fail("Expected StorageError when Drive rapid-dedup returns status=trashed")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+
+        // Case 3: status = "deleted"
+        iMiServer.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"code":0,"data":{"exists":true,"id":"777888333","status":"deleted","sha1":"$expectedSha1"}}"""),
+        )
+        try {
+            driveClient.uploadFile(
+                parentId = "202",
+                fileName = "status_deleted_rapid.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000000000L,
+                localModifyTimeMs = 1700000000000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = expectedSha1,
+            )
+            fail("Expected StorageError when Drive rapid-dedup returns status=deleted")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `executeWithRetry never retries post-send connection reset on non-idempotent requests`() = runTest {
+        var attempts = 0
+        try {
+            com.midrive.core.micloud.internal.executeWithRetry(maxAttempts = 3, isIdempotent = false) {
+                attempts++
+                throw CloudException.NetworkError(
+                    "Software caused connection abort (os error 103)",
+                    java.net.SocketException("Software caused connection abort"),
+                )
+            }
+            fail("Expected NetworkError without retry")
+        } catch (_: CloudException.NetworkError) {
+            assertEquals("Non-idempotent POST must NOT retry post-send socket abort", 1, attempts)
+        }
+    }
+
     private fun sha1Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-1").digest(bytes).joinToString("") { "%02x".format(it) }
 

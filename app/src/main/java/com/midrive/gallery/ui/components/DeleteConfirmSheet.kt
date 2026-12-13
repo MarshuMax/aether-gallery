@@ -474,7 +474,7 @@ fun DeleteConfirmSheet(
                 )
             }
 
-            // Option 2: Delete Cloud Only (P0-1: mandatory 2-step danger confirmation when unbacked CLOUD_ONLY items exist!)
+            // Option 2: Delete Cloud Only (mandatory 2-step confirmation for ALL cloud deletions!)
             if (showAllThreeWayOptions && plan.canDeleteCloudOnly) {
                 val isUnbackedCloudRisk = plan.hasUnbackedCloudOnlyItems
                 DeleteOptionCard(
@@ -510,11 +510,7 @@ fun DeleteConfirmSheet(
                     onClick = {
                         confirmingBothStep = false
                         confirmingLocalStep = false
-                        if (isUnbackedCloudRisk) {
-                            confirmingCloudOnlyStep = !confirmingCloudOnlyStep
-                        } else {
-                            onConfirmDelete(DeleteMode.CLOUD_ONLY, false)
-                        }
+                        confirmingCloudOnlyStep = !confirmingCloudOnlyStep
                     },
                     extraContent = {
                         if (isUnbackedCloudRisk) {
@@ -545,12 +541,32 @@ fun DeleteConfirmSheet(
                                     )
                                 }
                             }
+                        }
 
-                            AnimatedVisibility(visible = confirmingCloudOnlyStep) {
+                        AnimatedVisibility(visible = confirmingCloudOnlyStep) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (!isUnbackedCloudRisk) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = semantics.cloudOnly.copy(alpha = 0.12f),
+                                        border = BorderStroke(1.dp, semantics.cloudOnly.copy(alpha = 0.35f)),
+                                    ) {
+                                        Text(
+                                            text = "二次确认：即将从${cloudServiceName}删除这 ${plan.bothCount} 项云端副本（本地原件将保留并加入防自动上传列表）。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = semantics.onCloudOnlyContainer,
+                                            modifier = Modifier.padding(10.dp),
+                                        )
+                                    }
+                                }
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.End,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -565,12 +581,15 @@ fun DeleteConfirmSheet(
                                         onClick = { onConfirmDelete(DeleteMode.CLOUD_ONLY, false) },
                                         enabled = !isDeleting,
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = semantics.danger,
+                                            containerColor = if (isUnbackedCloudRisk) semantics.danger else semantics.cloudOnly,
                                             contentColor = Color.White,
                                         ),
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
-                                        Text("确认删除云端原件", fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = if (isUnbackedCloudRisk) "确认删除云端原件" else "确认仅删云端",
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }

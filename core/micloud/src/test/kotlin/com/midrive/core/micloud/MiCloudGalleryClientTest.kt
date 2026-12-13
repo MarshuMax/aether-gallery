@@ -950,6 +950,127 @@ class MiCloudGalleryClientTest {
         }
     }
 
+    @Test
+    fun `uploadFile rejects precomputedSha1 and sizeBytes mismatch before any HTTP request`() = runTest {
+        val payload = "gallery original image bytes".toByteArray(Charsets.UTF_8)
+        val wrongSha1 = "0".repeat(40)
+
+        try {
+            galleryClient.uploadFile(
+                parentId = "1",
+                fileName = "IMG_MISMATCH.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000001000L,
+                localModifyTimeMs = 1700000002000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = wrongSha1,
+            )
+            fail("Expected StorageError on precomputedSha1 mismatch")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+        assertEquals("No HTTP request may fire on SHA-1 mismatch", 0, iMiServer.requestCount)
+        assertEquals(0, kssServer.requestCount)
+
+        try {
+            galleryClient.uploadFile(
+                parentId = "1",
+                fileName = "IMG_SIZE_DRIFT.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong() + 100L,
+                localCreateTimeMs = 1700000001000L,
+                localModifyTimeMs = 1700000002000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = sha1Hex(payload),
+            )
+            fail("Expected StorageError on sizeBytes mismatch")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+        assertEquals("No HTTP request may fire on size mismatch", 0, iMiServer.requestCount)
+        assertEquals(0, kssServer.requestCount)
+    }
+
+    @Test
+    fun `uploadFile rapid dedup rejects mismatched content sha1 or size`() = runTest {
+        val payload = "gallery rapid dedup verification payload".toByteArray(Charsets.UTF_8)
+        val actualSha1 = sha1Hex(payload)
+        val differentSha1 = "f".repeat(40)
+
+        enqueuePrepareResponses()
+        iMiServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "result": "ok",
+                  "code": 0,
+                  "data": {
+                    "fileExists": true,
+                    "content": {
+                      "id": "gal_bad_sha1",
+                      "sha1": "$differentSha1",
+                      "size": ${payload.size}
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        try {
+            galleryClient.uploadFile(
+                parentId = "1",
+                fileName = "IMG_BAD_DEDUP.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000001000L,
+                localModifyTimeMs = 1700000002000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = actualSha1,
+            )
+            fail("Expected StorageError when rapid-dedup content.sha1 mismatches")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+
+        // Now test matching sha1 but mismatched content.size
+        iMiServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "result": "ok",
+                  "code": 0,
+                  "data": {
+                    "fileExists": true,
+                    "content": {
+                      "id": "gal_bad_size",
+                      "sha1": "$actualSha1",
+                      "size": ${payload.size + 999}
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        try {
+            galleryClient.uploadFile(
+                parentId = "1",
+                fileName = "IMG_BAD_SIZE_DEDUP.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = payload.size.toLong(),
+                localCreateTimeMs = 1700000001000L,
+                localModifyTimeMs = 1700000002000L,
+                openStream = { ByteArrayInputStream(payload) },
+                precomputedSha1 = actualSha1,
+            )
+            fail("Expected StorageError when rapid-dedup content.size mismatches")
+        } catch (_: CloudException.StorageError) {
+            // expected
+        }
+    }
+
     private fun enqueuePrepareResponses(e2eeStatus: String = "close") {
         iMiServer.enqueue(
             MockResponse().setResponseCode(200)

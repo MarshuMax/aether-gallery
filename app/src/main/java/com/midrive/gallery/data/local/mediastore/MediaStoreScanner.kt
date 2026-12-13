@@ -253,10 +253,10 @@ class MediaStoreScanner(
                 val shouldDetectSlim = !isUnchanged || (forceRescanSlimMetadata && !existing.isSlimThumbnail)
                 val detectedSlimSha1 = if (shouldDetectSlim) {
                     val isDetectablePhoto = !isVideo &&
-                        sizeBytes in 1024L..com.midrive.gallery.data.media.LocalSlimmer.MAX_DETECT_SLIM_FILE_BYTES &&
+                        sizeBytes >= 12L &&
                         com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage(displayName, mimeType, mediaKind.name)
                     val isDetectableVideo = isVideo &&
-                        sizeBytes in 1024L..com.midrive.gallery.data.media.LocalSlimmer.MAX_DETECT_SLIM_VIDEO_BYTES &&
+                        sizeBytes >= 12L &&
                         com.midrive.gallery.data.media.LocalSlimmer.isSlimDetectableVideo(displayName, mimeType, mediaKind.name)
                     if (isDetectablePhoto || isDetectableVideo) {
                         com.midrive.gallery.data.media.LocalSlimmer.detectSlimSha1(
