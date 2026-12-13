@@ -48,8 +48,7 @@ Aether 做的事情很单纯：**把原图和原视频原原本本传到云端�
 ## 最小可用步骤
 
 1. **安装 APK**
-   - 从 [Releases](https://github.com/MarshuMax/aether-gallery/releases) 获取对应架构的安装包：现代小米手机选 `arm64-v8a`，不确定机型选 `universal`。
-   - 如果仓库未配置发布签名密钥，Release 提供的是已做 16 KB 对齐的 `-unsigned.apk`，下载后用自己的密钥通过 `apksigner` 签名即可安装。
+   - 从 [Releases](https://github.com/MarshuMax/aether-gallery/releases) 下载对应架构的已签名 APK 直接安装：现代小米手机选 `arm64-v8a`，不确定机型选 `universal`。
 2. **授予必要权限**
    - 打开 Aether，按提示授予「照片和视频」以及「访问媒体位置」权限（Android 10+ 缺少媒体位置权限时系统会抹掉 EXIF 中的 GPS 字段，Aether 会拒绝上传残缺副本）。
    - 如果要在云相册模式下直接释放本地原件，还需要在系统设置里授予「所有文件访问权限」，并在应用「设置」里打开「允许直接释放本地原件」。

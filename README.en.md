@@ -48,8 +48,7 @@ Aether exists to do one job cleanly: **upload untouched originals to the cloud, 
 ## Quick Start
 
 1. **Install the APK**
-   - Grab the right build from [Releases](https://github.com/MarshuMax/aether-gallery/releases): `arm64-v8a` for modern Xiaomi/Android phones, or `universal` if unsure.
-   - If release signing secrets are not set on the repository, the published APKs are 16 KB aligned `-unsigned.apk` files ready to sign with your own keystore via `apksigner`.
+   - Download the signed APK for your device from [Releases](https://github.com/MarshuMax/aether-gallery/releases) and install it directly: pick `arm64-v8a` for modern Xiaomi/Android phones, or `universal` if unsure.
 2. **Grant Required Permissions**
    - Grant **Photos & Videos** and **Access Media Location** (`ACCESS_MEDIA_LOCATION`). On Android 10+, without media-location access the OS strips EXIF GPS bytes on read; Aether refuses to upload redacted copies.
    - To release local originals directly in Xiaomi Cloud Gallery mode without touching Android's trash, also grant **All Files Access** (`MANAGE_EXTERNAL_STORAGE`) and turn on **Allow direct release of local originals** in Settings.
