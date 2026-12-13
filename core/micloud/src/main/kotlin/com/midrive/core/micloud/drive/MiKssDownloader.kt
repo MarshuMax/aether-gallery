@@ -9,6 +9,8 @@ import com.midrive.core.micloud.internal.objectOrNull
 import com.midrive.core.micloud.internal.parseSafeHttpUrl
 import com.midrive.core.micloud.internal.stringOrNull
 import com.midrive.core.micloud.model.CloudDownloadSpec
+import com.midrive.core.micloud.model.CloudItem
+import com.midrive.core.micloud.model.CloudUploadResult
 import com.midrive.core.micloud.model.CloudException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -128,6 +130,34 @@ class MiKssDownloader(
             postFormMeta = meta,
             expireAtMs = expireAtMs,
         )
+    }
+
+    /** Upload receipts may echo client metadata, including for rapid uploads. Read the actual object. */
+    suspend fun verifyUpload(
+        receipt: CloudUploadResult,
+        expectedBytes: Long,
+        expectedSha1: String,
+        getDetail: suspend (String) -> Pair<CloudItem, CloudDownloadSpec>?,
+    ): Boolean {
+        if (receipt.fileId.isBlank() || expectedBytes <= 0 || receipt.sizeBytes != expectedBytes ||
+            !receipt.sha1.equals(expectedSha1, ignoreCase = true) ||
+            !Regex("[a-fA-F0-9]{40}").matches(expectedSha1)
+        ) return false
+        return verifyRemoteCopy(receipt.fileId, expectedBytes, expectedSha1, getDetail)
+    }
+
+    suspend fun verifyRemoteCopy(
+        fileId: String,
+        expectedBytes: Long,
+        expectedSha1: String,
+        getDetail: suspend (String) -> Pair<CloudItem, CloudDownloadSpec>?,
+    ): Boolean {
+        val (remote, spec) = getDetail(fileId) ?: return false
+        if (remote.id != fileId || remote.isFolder || remote.sizeBytes != expectedBytes ||
+            spec.url.isBlank() ||
+            (!remote.sha1.isNullOrBlank() && !remote.sha1.equals(expectedSha1, ignoreCase = true))
+        ) return false
+        return verifyOriginal(spec, expectedBytes, expectedSha1)
     }
 
     /** Hash the complete CDN response without writing a second original to local storage. */

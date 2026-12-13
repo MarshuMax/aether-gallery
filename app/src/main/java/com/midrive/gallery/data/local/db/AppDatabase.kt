@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingOperationEntity::class,
         UploadExclusionEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -50,13 +50,25 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE local_media ADD COLUMN slimCheckPending INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE local_media ADD COLUMN mediaGeneration INTEGER NOT NULL DEFAULT 0")
+                // Recheck each collection when readable, even if only one permission is granted today.
+                db.execSQL("UPDATE local_media SET slimCheckPending = 1 WHERE isSlimThumbnail = 0")
+                db.execSQL("DELETE FROM unified_media WHERE displayState = 'LOCAL_ONLY'")
+                // Old failed deletes require a new selection and confirmation.
+                db.execSQL("DELETE FROM pending_operations WHERE opType = 'DELETE_CLOUD'")
+            }
+        }
+
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 AppDatabase::class.java,
                 DB_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
     }
 }

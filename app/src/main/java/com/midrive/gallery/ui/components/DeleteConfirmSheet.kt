@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.midrive.core.micloud.model.CloudEngineMode
+import com.midrive.gallery.domain.permitsProtectedDeletion
 import com.midrive.gallery.domain.DeleteMode
 import com.midrive.gallery.domain.DeletePlan
 import com.midrive.gallery.domain.DeleteProgressPhase
@@ -73,6 +74,7 @@ import com.midrive.gallery.ui.util.toShortEngineLabel
 fun DeleteConfirmSheet(
     plan: DeletePlan,
     directEnabled: Boolean,
+    protectCloudOriginals: Boolean,
     isDeleting: Boolean,
     blockedReason: String? = null,
     engineMode: CloudEngineMode = CloudEngineMode.XIAOMI_GALLERY,
@@ -360,8 +362,21 @@ fun DeleteConfirmSheet(
                 }
             }
 
-            // Option 1: Delete Local Only (Keep Cloud Copy)
-            if (plan.canDeleteLocalOnly) {
+            val localAllowed = permitsProtectedDeletion(
+                protectCloudOriginals, DeleteMode.LOCAL_ONLY, localRoute, plan.hasUnbackedLocalItems,
+            )
+            if (protectCloudOriginals) {
+                Text(
+                    text = when {
+                        plan.hasUnbackedLocalItems -> "云端原件保护已开启。为防止系统回收站联动删除，请只选择已备份的项目释放。"
+                        plan.bothCount > 0 && !localAllowed -> "云端原件保护已开启。请在设置中授予所有文件访问权限并开启直接释放。"
+                        else -> "云端原件保护已开启。若需删除云端文件，可在设置中临时关闭保护。"
+                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            if (plan.canDeleteLocalOnly && localAllowed) {
                 DeleteOptionCard(
                     icon = Icons.Rounded.CleaningServices,
                     accentColor = semantics.both,
@@ -377,7 +392,7 @@ fun DeleteConfirmSheet(
                         localRoute == LocalDeleteRoute.BLOCKED ->
                             "为避免系统回收站联动删除云端，已保留原件。需在设置中授予所有文件访问权限并开启直接释放。"
                         direct && isGalleryMode ->
-                            "逐项核对云端和本地原件。缺少云端指纹时需下载完整内容校验，建议使用 Wi-Fi。系统相册回显取决于系统版本和同步状态。"
+                            "逐项回读完整云端原件并核对本地指纹，建议使用 Wi-Fi。系统相册回显取决于系统版本和同步状态。"
                         direct -> "逐项核对原件后直接删除本地副本，云盘副本保留。"
                         else -> "系统将请求移入回收站。已备份项会先核对云端副本。"
                     },
@@ -475,7 +490,7 @@ fun DeleteConfirmSheet(
             }
 
             // Option 2: Delete Cloud Only (mandatory 2-step confirmation for ALL cloud deletions!)
-            if (showAllThreeWayOptions && plan.canDeleteCloudOnly) {
+            if (!protectCloudOriginals && showAllThreeWayOptions && plan.canDeleteCloudOnly) {
                 val isUnbackedCloudRisk = plan.hasUnbackedCloudOnlyItems
                 DeleteOptionCard(
                     icon = Icons.Rounded.CloudOff,
@@ -599,7 +614,7 @@ fun DeleteConfirmSheet(
             }
 
             // Option 3: Delete Both Local and Cloud (with mandatory 2-step confirmation)
-            if (showAllThreeWayOptions && supportsTrash && plan.canDeleteBoth) {
+            if (!protectCloudOriginals && showAllThreeWayOptions && supportsTrash && plan.canDeleteBoth) {
                 DeleteOptionCard(
                     icon = Icons.Rounded.DeleteForever,
                     accentColor = semantics.danger,
@@ -668,7 +683,7 @@ fun DeleteConfirmSheet(
                 )
             }
 
-            if (!showAllThreeWayOptions && !isDeleting && (plan.canDeleteCloudOnly || plan.canDeleteBoth)) {
+            if (!protectCloudOriginals && !showAllThreeWayOptions && !isDeleting && (plan.canDeleteCloudOnly || plan.canDeleteBoth)) {
                 TextButton(
                     onClick = { showAllThreeWayOptions = true },
                     modifier = Modifier.fillMaxWidth(),

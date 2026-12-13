@@ -132,6 +132,14 @@ fun localDeleteRoute(
     else -> LocalDeleteRoute.TRASH
 }
 
+/** Android trash can propagate deletions through Xiaomi Gallery, even when using Drive. */
+fun permitsProtectedDeletion(
+    protectionEnabled: Boolean,
+    mode: DeleteMode,
+    route: LocalDeleteRoute,
+    hasUnbacked: Boolean,
+): Boolean = !protectionEnabled || (mode == DeleteMode.LOCAL_ONLY && route == LocalDeleteRoute.DIRECT && !hasUnbacked)
+
 sealed class DeleteExecutionResult {
     data class Completed(
         val mode: DeleteMode,
@@ -195,6 +203,8 @@ data class AppSettings(
     val backupRootFolderName: String = "PhotoVault",
     val selectedBackupBuckets: Set<String> = setOf("Camera"),
     val useDirectDeleteIfGranted: Boolean = false,
+    // Temporary unlock is in memory only. A new process always starts protected.
+    val protectCloudOriginals: Boolean = true,
     val gridColumnCount: Int = 4,
     val hyperOsConflictWarningDismissed: Boolean = false,
 )

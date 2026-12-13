@@ -123,8 +123,17 @@ class RoutingCloudProvider(
     override suspend fun rename(recordId: String, newName: String) =
         active().rename(recordId, newName)
 
+    private fun deletionProvider(): CloudStorageProvider {
+        val current = settingsStore.current()
+        check(!current.protectCloudOriginals) { "云端原件保护已开启，已阻止删除" }
+        return when (current.cloudEngineMode) {
+            CloudEngineMode.XIAOMI_GALLERY -> galleryClient
+            CloudEngineMode.XIAOMI_DRIVE -> driveClient
+        }
+    }
+
     override suspend fun moveToTrash(targets: List<CloudDeleteTarget>): CloudBatchOpResult =
-        active().moveToTrash(targets)
+        deletionProvider().moveToTrash(targets)
 
     override suspend fun listTrash(cursor: String?): CloudTrashPage =
         active().listTrash(cursor)
@@ -133,5 +142,5 @@ class RoutingCloudProvider(
         active().restoreFromTrash(trashItemId)
 
     override suspend fun purgeFromTrash(trashItemId: String) =
-        active().purgeFromTrash(trashItemId)
+        deletionProvider().purgeFromTrash(trashItemId)
 }

@@ -789,6 +789,7 @@ fun TimelineScreen(
     if (plan != null) {
         DeleteConfirmSheet(
             directEnabled = settings.useDirectDeleteIfGranted,
+            protectCloudOriginals = settings.protectCloudOriginals,
             plan = plan,
             isDeleting = isDeleting,
             blockedReason = deleteBlockedMessage,

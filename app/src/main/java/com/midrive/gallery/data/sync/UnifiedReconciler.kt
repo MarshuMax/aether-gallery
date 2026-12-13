@@ -177,7 +177,7 @@ object ReconcilerEngine {
             cloudThumbBySha1.entries.associate { (k, v) -> k.trim().lowercase() to v }
         }
 
-        val activeLocals = localItems.filter { !it.isTrashed }
+        val activeLocals = localItems.filter { !it.isTrashed && !it.slimCheckPending }
         val activeClouds = cloudItems.filter { !it.isInTrash }
 
         val localByKey = LinkedHashMap<StrongKey, MutableList<LocalMediaEntity>>()

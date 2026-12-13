@@ -1,5 +1,7 @@
 package com.midrive.gallery.data.local.mediastore
 
+import com.midrive.gallery.rust.SlimDetectState
+import com.midrive.gallery.data.media.LocalSlimmer
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
@@ -33,7 +35,7 @@ data class LocalScanResult(
  *
  * Key performance and reliability guarantees:
  * - Serialized via [scanMutex] so overlapping foreground/background scans never clobber each other.
- * - Zero synchronous file I/O during cursor traversal (uses O(1) filename heuristic for Motion Photos).
+ * - Retry unreadable headers without re-reading other unchanged files.
  * - Resilient against MIUI/HyperOS/OEM MediaStore selection quirks by falling back to minimal `SIZE > 0`.
  * - Merges into Room transactionally via `mergeUpsertBatch` so concurrent hashing/slimming updates are
  *   never overwritten by a stale scan snapshot.
@@ -153,6 +155,7 @@ class MediaStoreScanner(
             add(MediaStore.MediaColumns.SIZE)
             add(MediaStore.MediaColumns.DATE_TAKEN)
             add(MediaStore.MediaColumns.DATE_MODIFIED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(MediaStore.MediaColumns.GENERATION_MODIFIED)
             add(MediaStore.MediaColumns.WIDTH)
             add(MediaStore.MediaColumns.HEIGHT)
             add(MediaStore.MediaColumns.BUCKET_ID)
@@ -175,7 +178,14 @@ class MediaStoreScanner(
             projection = projection,
             primarySelection = primarySelection,
             sortOrder = sortOrder,
-        ) ?: return false
+        ) ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Some vendor providers reject GENERATION_MODIFIED even on Android 11+.
+            queryCollectionResilient(
+                collectionUri, projection.filterNot { it == MediaStore.MediaColumns.GENERATION_MODIFIED }.toTypedArray(),
+                primarySelection, sortOrder,
+            )
+        } else null
+        if (cursor == null) return false
 
         val batch = ArrayList<LocalMediaEntity>(UPSERT_BATCH_SIZE)
         val isVideo = mediaKind == MediaKind.VIDEO
@@ -187,6 +197,9 @@ class MediaStoreScanner(
             val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
             val dateTakenCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
             val dateModifiedCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+            val generationCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                c.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            } else -1
             val widthCol = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
             val heightCol = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
             val bucketIdCol = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID)
@@ -246,31 +259,24 @@ class MediaStoreScanner(
                 )
 
                 val existing = existingById[id]
+                val mediaGeneration = if (generationCol >= 0 && !c.isNull(generationCol)) c.getLong(generationCol) else 0L
                 val isUnchanged = existing != null &&
+                    existing.mediaGeneration == mediaGeneration &&
+                    existing.contentUri == contentUri.toString() &&
                     existing.sizeBytes == sizeBytes &&
                     existing.dateModifiedSec == dateModifiedSec
 
-                val shouldDetectSlim = !isUnchanged || (forceRescanSlimMetadata && !existing.isSlimThumbnail)
-                val detectedSlimSha1 = if (shouldDetectSlim) {
-                    val isDetectablePhoto = !isVideo &&
-                        sizeBytes >= 12L &&
-                        com.midrive.gallery.data.media.LocalSlimmer.isExifReadableImage(displayName, mimeType, mediaKind.name)
-                    val isDetectableVideo = isVideo &&
-                        sizeBytes >= 12L &&
-                        com.midrive.gallery.data.media.LocalSlimmer.isSlimDetectableVideo(displayName, mimeType, mediaKind.name)
-                    if (isDetectablePhoto || isDetectableVideo) {
-                        com.midrive.gallery.data.media.LocalSlimmer.detectSlimSha1(
-                            context = context,
-                            uri = contentUri,
-                            isVideo = isVideo,
-                        )?.trim()?.lowercase()
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
-
+                val shouldDetectSlim = !isUnchanged || existing.slimCheckPending ||
+                    existing.mimeType != mimeType || existing.displayName != displayName ||
+                    (forceRescanSlimMetadata && !existing.isSlimThumbnail)
+                val inspection = if (shouldDetectSlim && (
+                        LocalSlimmer.isExifReadableImage(displayName, mimeType, mediaKind.name) ||
+                            LocalSlimmer.isSlimDetectableVideo(displayName, mimeType, mediaKind.name)
+                    )
+                ) {
+                    LocalSlimmer.inspectSlimMetadata(context, contentUri, isVideo)
+                } else null
+                val detectedSlimSha1 = (inspection as? SlimDetectState.Found)?.originalSha1
                 val isSlimThumbnail = when {
                     detectedSlimSha1 != null -> true
                     isUnchanged -> existing.isSlimThumbnail
@@ -311,6 +317,8 @@ class MediaStoreScanner(
                         isTrashed = false,
                         scanGeneration = generation,
                         isSlimThumbnail = isSlimThumbnail,
+                        slimCheckPending = inspection == SlimDetectState.Unsupported,
+                        mediaGeneration = mediaGeneration,
                     ),
                 )
 

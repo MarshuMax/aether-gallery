@@ -317,7 +317,7 @@ fun SettingsScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = "有 $pendingOpCount 项未完成的云端删除队列，网络恢复后将继续重试",
+                                            text = "有 $pendingOpCount 项旧删除记录，后台不会自动重试",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = semantics.onDangerContainer,
                                             modifier = Modifier.weight(1f),
@@ -381,7 +381,7 @@ fun SettingsScreen(
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Backup,
                         title = "后台自动备份",
-                        subtitle = "定时将已勾选相册中的本地新照片增量上传至$cloudServiceName",
+                        subtitle = "上传后回读$cloudServiceName 中的原件，额外下载流量约等于上传文件大小",
                         checked = settings.autoBackupEnabled,
                         onCheckedChange = viewModel::setAutoBackup,
                     )
@@ -608,9 +608,24 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Shield,
+                        title = "保护云端原件",
+                        subtitle = if (settings.protectCloudOriginals) {
+                            "阻止云端删除、彻底删除和可能联动的系统回收站操作。仅允许直接释放已核验的本地副本。"
+                        } else {
+                            "已临时解锁删除，进程重启、退出账号或切换引擎后恢复保护。上传始终核验原件。"
+                        },
+                        checked = settings.protectCloudOriginals,
+                        enabled = true,
+                        onCheckedChange = viewModel::setCloudProtection,
+                    )
+
+                    HorizontalDivider(color = semantics.subtleDivider, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.Shield,
                         title = "允许直接释放本地原件",
                         subtitle = if (hasAllFilesAccess) {
-                            "确认后直接释放已同步原件，不进系统回收站。关闭后云相册将停止释放，云盘改用回收站。"
+                            "逐项回读并验证云端原件，确认后释放本地副本，不进系统回收站。建议使用 Wi-Fi。"
                         } else {
                             "需先在上方授予「所有文件访问权限」后生效"
                         },
@@ -693,12 +708,12 @@ fun SettingsScreen(
                         Text(
                             text = if (settings.cloudEngineMode == CloudEngineMode.XIAOMI_GALLERY) {
                                 "1. 小米云相册模式直连 i.mi.com 云相册：浏览云端照片仅加载轻量缩略图，点「下载原图」才拉取原件。\n" +
-                                    "2. 直接释放不进系统回收站。缺少云端指纹时将下载完整内容校验，建议连接 Wi-Fi。系统相册回显取决于设备和同步状态。\n" +
+                                    "2. 直接释放不进系统回收站。上传后和释放前都会完整回读云端文件，建议连接 Wi-Fi。系统相册回显取决于设备和同步状态。\n" +
                                     "3. 执行「仅删云端」时，本地保留副本位于 Pictures 或 Movies 下的「云翼本地保留」。其他应用仍可能同步该目录。"
                             } else {
                                 "1. 本应用将您的照片独立备份至小米云盘「/${settings.backupRootFolderName}」目录，与原生云相册完全隔离，共用同一个小米云存储空间。\n" +
                                     "2. 如仅使用云盘模式备份，建议关闭系统相册自动同步以避免同一张照片在云相册与云盘各存一份。\n" +
-                                    "3. 放心使用「三选一删除」：仅删本地会先复核云盘完整度；仅删云盘会自动加入防自动上传列表。"
+                                    "3. 上传后和释放本地前会回读云盘原件。要删除云端文件，需临时关闭原件保护。"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = semantics.onLocalOnlyContainer.copy(alpha = 0.92f),

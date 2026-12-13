@@ -1340,6 +1340,13 @@ class SettingsViewModel(
         }
     }
 
+    fun setCloudProtection(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(protectCloudOriginals = enabled) }
+            if (!enabled) _snackbarMessage.tryEmit("已临时解锁删除。重启进程、退出账号或切换引擎后自动恢复保护")
+        }
+    }
+
     fun setUseDirectDeleteIfGranted(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(useDirectDeleteIfGranted = enabled) }

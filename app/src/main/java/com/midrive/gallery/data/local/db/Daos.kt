@@ -46,13 +46,13 @@ interface LocalMediaDao {
     @Query("SELECT * FROM local_media WHERE mediaStoreId IN (:ids)")
     suspend fun getByIds(ids: List<Long>): List<LocalMediaEntity>
 
-    @Query("SELECT * FROM local_media WHERE isTrashed = 0 AND sha1 = :sha1Lower")
+    @Query("SELECT * FROM local_media WHERE isTrashed = 0 AND slimCheckPending = 0 AND sha1 = :sha1Lower")
     suspend fun getActiveBySha1Exact(sha1Lower: String): List<LocalMediaEntity>
 
     suspend fun getActiveBySha1(sha1: String): List<LocalMediaEntity> =
         getActiveBySha1Exact(sha1.trim().lowercase())
 
-    @Query("SELECT * FROM local_media WHERE isTrashed = 0 AND isSlimThumbnail = 0 AND (sha1 IS NULL OR sha1 = '')")
+    @Query("SELECT * FROM local_media WHERE isTrashed = 0 AND slimCheckPending = 0 AND isSlimThumbnail = 0 AND (sha1 IS NULL OR sha1 = '')")
     suspend fun getUnhashedActive(): List<LocalMediaEntity>
 
     @Query("SELECT COUNT(*) FROM local_media WHERE isTrashed = 0")
@@ -82,6 +82,8 @@ interface LocalMediaDao {
                 // Newer direct write (markSlimmed / restoreOriginalInPlace / preserveLocalCopy) wins!
                 live != null && live.scanGeneration > normalizedRow.scanGeneration -> live
                 live != null &&
+                    live.mediaGeneration == normalizedRow.mediaGeneration &&
+                    live.contentUri == normalizedRow.contentUri &&
                     live.sizeBytes == normalizedRow.sizeBytes &&
                     live.dateModifiedSec == normalizedRow.dateModifiedSec -> {
                     val liveSha1 = live.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
@@ -104,6 +106,9 @@ interface LocalMediaDao {
         upsertAll(merged)
     }
 
+    @Query("UPDATE local_media SET slimCheckPending = 1 WHERE mediaStoreId = :id AND scanGeneration = :generation")
+    suspend fun deferSlimCheck(id: Long, generation: Long)
+
     @Query("UPDATE local_media SET sha1 = :sha1Lower WHERE mediaStoreId = :mediaStoreId")
     suspend fun updateSha1Exact(mediaStoreId: Long, sha1Lower: String)
 
@@ -112,7 +117,7 @@ interface LocalMediaDao {
         UPDATE local_media
         SET sha1 = :sha1Lower
         WHERE mediaStoreId = :mediaStoreId
-          AND isSlimThumbnail = 0
+          AND isSlimThumbnail = 0 AND slimCheckPending = 0
           AND sizeBytes = :sizeBytes
           AND dateModifiedSec = :dateModifiedSec
         """,
@@ -179,7 +184,7 @@ interface LocalMediaDao {
     @Query(
         """
         UPDATE local_media
-        SET isSlimThumbnail = 1, isMotionPhoto = 0, microVideoOffset = NULL,
+        SET isSlimThumbnail = 1, slimCheckPending = 0, isMotionPhoto = 0, microVideoOffset = NULL,
             sizeBytes = :sizeBytes, dateModifiedSec = :dateModifiedSec, sha1 = :originalSha1Lower,
             scanGeneration = :scanGeneration
         WHERE mediaStoreId = :mediaStoreId
@@ -263,6 +268,10 @@ interface CloudMediaDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<CloudMediaEntity>)
+
+    // Upload completion must not replace an entry created by a concurrent index refresh.
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertUploadedIfAbsent(item: CloudMediaEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: CloudMediaEntity)

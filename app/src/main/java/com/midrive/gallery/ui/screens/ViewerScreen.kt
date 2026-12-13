@@ -627,6 +627,7 @@ fun ViewerScreen(
     if (plan != null) {
         DeleteConfirmSheet(
             directEnabled = settings.useDirectDeleteIfGranted,
+            protectCloudOriginals = settings.protectCloudOriginals,
             plan = plan,
             isDeleting = isActionBusy,
             blockedReason = deleteBlockedMessage,

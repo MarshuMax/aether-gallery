@@ -22,7 +22,8 @@ import com.midrive.core.micloud.model.CloudRecordType
 import com.midrive.gallery.data.local.db.AppDatabase
 import com.midrive.gallery.data.local.db.CloudMediaEntity
 import com.midrive.gallery.data.local.db.LocalMediaEntity
-import com.midrive.gallery.data.local.db.PendingOperationEntity
+import com.midrive.gallery.rust.SlimDetectState
+import com.midrive.gallery.domain.permitsProtectedDeletion
 import com.midrive.gallery.data.local.db.UploadExclusionEntity
 import com.midrive.gallery.data.media.LocalSlimmer
 import com.midrive.gallery.data.settings.SettingsStore
@@ -46,8 +47,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -109,7 +108,7 @@ object DeletePlanBuilder {
  * - Live [deleteProgress] StateFlow and cooperative [cancelActiveDelete] mid-batch cancellation.
  * - Preserved-folder protection (never destroys `云翼本地保留` or unrelated duplicate copies).
  * - Streaming SHA-1 verification during `CLOUD_ONLY` local safety copy (blocks silent GPS redaction).
- * - Session- and engine-scoped Outbox (`pending_operations`) with stale `IN_PROGRESS` recovery & payload shrinking.
+ * - Cloud deletes run only within a freshly confirmed, unlocked operation.
  */
 class SafeDeleteCoordinator(
     private val verifier: MiKssDownloader,
@@ -120,7 +119,6 @@ class SafeDeleteCoordinator(
     private val reconciler: UnifiedReconciler,
 ) {
     private val contentResolver = context.applicationContext.contentResolver
-    private val json = Json { ignoreUnknownKeys = true }
     private val pendingBatches = ConcurrentHashMap<String, PendingDeleteBatch>()
 
     private val _deleteProgress = MutableStateFlow<DeleteProgressSnapshot?>(null)
@@ -129,7 +127,6 @@ class SafeDeleteCoordinator(
     private val coordinatorMutex = kotlinx.coroutines.sync.Mutex()
     private val activeDeleteFlag = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
-    private val outboxAbortFlag = AtomicBoolean(false)
 
     val isDeleteActive: Boolean
         get() = activeDeleteFlag.get()
@@ -156,27 +153,10 @@ class SafeDeleteCoordinator(
         val accumulatedFreedBytes: Long = 0L,
     )
 
-    @Serializable
     private data class PreservedCopyRef(
         val uri: String,
         val sizeBytes: Long,
         val sha1: String? = null,
-    )
-
-    @Serializable
-    private data class PendingCloudDeletePayload(
-        val targets: List<PendingCloudTarget>,
-        val engineMode: String? = null,
-        val owner: String? = null,
-        val preservedCopyByCloudId: Map<String, PreservedCopyRef> = emptyMap(),
-        val deleteMode: String? = null,
-        val localAlreadyDeleted: Boolean = false,
-    )
-
-    @Serializable
-    private data class PendingCloudTarget(
-        val id: String,
-        val wireType: String,
     )
 
     private fun currentOwner(): String? {
@@ -188,7 +168,6 @@ class SafeDeleteCoordinator(
         DeletePlanBuilder.buildDeletePlan(items)
 
     suspend fun clearPendingCloudDeletes() = withContext(Dispatchers.IO) {
-        outboxAbortFlag.set(true)
         coordinatorMutex.withLock {
             db.pendingOperationDao().deleteAll()
         }
@@ -196,7 +175,6 @@ class SafeDeleteCoordinator(
 
     suspend fun clearPendingBatchesForSessionChange() = withContext(Dispatchers.IO) {
         cancelRequested.set(true)
-        outboxAbortFlag.set(true)
         coordinatorMutex.withLock {
             val staleIds = pendingBatches.values.flatMap { it.affectedUnifiedIds }
             pendingBatches.clear()
@@ -222,6 +200,14 @@ class SafeDeleteCoordinator(
         coordinatorMutex.withLock {
             if (initialOwner != currentOwner() || initialEngine != cloudProvider.engineMode) {
                 return@withLock DeleteExecutionResult.Blocked("账号或云端引擎已切换，请重新选择")
+            }
+            if (mode != DeleteMode.LOCAL_ONLY) {
+                if (settingsStore.current().protectCloudOriginals) {
+                    return@withLock DeleteExecutionResult.Blocked("云端原件保护已开启，已阻止删除")
+                }
+                if (uniqueItems.any { it.cloudCount > 1 }) {
+                    return@withLock DeleteExecutionResult.Blocked("所选项目包含多个云端副本，请在小米官方相册中逐个确认")
+                }
             }
             if (mode != DeleteMode.CLOUD_ONLY && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 return@withLock DeleteExecutionResult.Blocked("当前系统不支持回收站确认，已停用本地删除")
@@ -257,6 +243,11 @@ class SafeDeleteCoordinator(
                 return@withLock DeleteExecutionResult.Blocked("待确认的本地操作批次已失效，状态已自动恢复，请重新确认")
             }
 
+            if (settingsStore.current().protectCloudOriginals) {
+                resetSyncStatuses(batch.affectedUnifiedIds)
+                reconciler.reconcile()
+                return@withLock DeleteExecutionResult.Blocked("已恢复原件保护，已停止后续删除")
+            }
             if (batch.engineMode != cloudProvider.engineMode || batch.owner != currentOwner()) {
                 resetSyncStatuses(batch.affectedUnifiedIds)
                 reconciler.reconcile()
@@ -314,19 +305,15 @@ class SafeDeleteCoordinator(
                 )
             }
 
-            // All local chunks are now deleted. If BOTH mode, execute Step B (cloud soft-delete via Outbox).
+            // All local chunks are now deleted. If BOTH mode, execute Step B (cloud soft-delete after explicit confirmation).
             if (batch.mode == DeleteMode.BOTH && batch.cloudEntitiesAfterLocalApproval.isNotEmpty()) {
                 _deleteProgress.value = DeleteProgressSnapshot(
                     phase = DeleteProgressPhase.DELETING_CLOUD,
                     completed = 0,
                     total = batch.cloudEntitiesAfterLocalApproval.size,
                 )
-                val cloudResult = executeCloudTrashWithOutbox(
-                    primaryUnifiedId = batch.affectedUnifiedIds.firstOrNull() ?: "batch",
+                val cloudResult = executeConfirmedCloudTrash(
                     cloudEntities = batch.cloudEntitiesAfterLocalApproval,
-                    deleteMode = DeleteMode.BOTH,
-                    localAlreadyDeleted = true,
-                    keepOutboxOnZeroSuccess = true,
                 )
                 if (cloudResult.errorMessages.isNotEmpty()) {
                     batch.failedReasons.addAll(cloudResult.errorMessages)
@@ -350,134 +337,6 @@ class SafeDeleteCoordinator(
                 activeDeleteFlag.set(false)
                 cancelRequested.set(false)
                 _deleteProgress.value = null
-            }
-        }
-    }
-
-    /**
-     * Retries incomplete `DELETE_CLOUD` Outbox operations persisted in `pending_operations`,
-     * including stale `IN_PROGRESS` operations orphaned by an earlier crash.
-     *
-     * P0-6 hardened:
-     * - Serialized via [coordinatorMutex] and honors [outboxAbortFlag] if user clicks "取消全部".
-     * - Scoped strictly to the active [CloudEngineMode].
-     * - For `XIAOMI_GALLERY` preserved-copy deletes, re-verifies every preserved local copy on disk
-     *   before replaying `moveToTrash` (dropping any target whose safety copy is missing/corrupted).
-     * - Shrinks `payloadJson` on partial success.
-     */
-    suspend fun retryPendingCloudDeletes() = withContext(Dispatchers.IO) {
-        if (cloudProvider.currentSession() == null) return@withContext
-        coordinatorMutex.withLock {
-            if (cloudProvider.currentSession() == null) return@withLock
-            outboxAbortFlag.set(false)
-            val opDao = db.pendingOperationDao()
-            val now = System.currentTimeMillis()
-            val staleCutoff = now - STALE_IN_PROGRESS_MS
-            val retryable = opDao.getRetryable(staleCutoff).filter { it.opType == OP_TYPE_DELETE_CLOUD }
-            if (retryable.isEmpty()) return@withLock
-
-            val activeEngine = cloudProvider.engineMode.name
-            var anyChanged = false
-            for (op in retryable) {
-                if (outboxAbortFlag.get() || cloudProvider.currentSession() == null) break
-                if (op.retryCount >= MAX_OUTBOX_RETRIES) {
-                    opDao.updateState(
-                        opId = op.opId,
-                        state = STATE_ABORTED,
-                        retryCount = op.retryCount,
-                        updatedAtMs = System.currentTimeMillis(),
-                    )
-                    continue
-                }
-                val payload = runCatching {
-                    json.decodeFromString(PendingCloudDeletePayload.serializer(), op.payloadJson)
-                }.getOrNull()
-                if (payload == null || payload.targets.isEmpty()) {
-                    opDao.deleteById(op.opId)
-                    continue
-                }
-                // Legacy tasks and tasks from a previous account must never be replayed.
-                if (payload.owner == null || payload.owner != currentOwner() || payload.engineMode == null) {
-                    opDao.deleteById(op.opId)
-                    continue
-                }
-                if (payload.engineMode != activeEngine) continue
-
-                // P1-2 Outbox safety: ONLY auto-replay if this is a verified DeleteMode.BOTH retry
-                // (where local files were already deleted in Step A) OR the target has a verified intact
-                // preservedCopyByCloudId on disk. NEVER silently auto-delete cloud originals from an
-                // unverified CLOUD_ONLY crash leftover!
-                val isVerifiedBothRetry = payload.deleteMode == DeleteMode.BOTH.name && payload.localAlreadyDeleted
-                val verifiedTargets = if (isVerifiedBothRetry) {
-                    payload.targets
-                } else {
-                    payload.targets.filter { target ->
-                        val ref = payload.preservedCopyByCloudId[target.id] ?: return@filter false
-                        verifyPreservedUriIntact(
-                            uri = Uri.parse(ref.uri),
-                            expectedSizeBytes = ref.sizeBytes,
-                            expectedSha1 = ref.sha1,
-                        )
-                    }
-                }
-
-                if (verifiedTargets.isEmpty()) {
-                    opDao.updateState(
-                        opId = op.opId,
-                        state = STATE_ABORTED,
-                        retryCount = MAX_OUTBOX_RETRIES,
-                        updatedAtMs = System.currentTimeMillis(),
-                    )
-                    continue
-                }
-
-                val targets = verifiedTargets.map {
-                    CloudDeleteTarget(id = it.id, type = CloudRecordType.fromWire(it.wireType))
-                }
-                if (outboxAbortFlag.get() || payload.owner != currentOwner() ||
-                    payload.engineMode != cloudProvider.engineMode.name
-                ) break
-                val result = runCatching { cloudProvider.moveToTrash(targets) }.getOrNull()
-                if (result == null) {
-                    val nextRetryCount = op.retryCount + 1
-                    val nextState = if (nextRetryCount >= MAX_OUTBOX_RETRIES) STATE_ABORTED else STATE_FAILED
-                    opDao.updateState(
-                        opId = op.opId,
-                        state = nextState,
-                        retryCount = nextRetryCount,
-                        updatedAtMs = System.currentTimeMillis(),
-                    )
-                    continue
-                }
-
-                if (result.succeededIds.isNotEmpty()) {
-                    markCloudTrashedChunked(result.succeededIds)
-                    anyChanged = true
-                }
-                val succeededSet = result.succeededIds.toSet()
-                val remaining = verifiedTargets.filterNot { it.id in succeededSet }
-                if (result.allSucceeded || remaining.isEmpty()) {
-                    opDao.deleteById(op.opId)
-                } else {
-                    val nextRetryCount = op.retryCount + 1
-                    val nextState = if (nextRetryCount >= MAX_OUTBOX_RETRIES) STATE_ABORTED else STATE_FAILED
-                    val remainingIds = remaining.mapTo(HashSet()) { it.id }
-                    val shrunkPreserved = payload.preservedCopyByCloudId.filterKeys { it in remainingIds }
-                    val shrunkJson = json.encodeToString(
-                        PendingCloudDeletePayload.serializer(),
-                        payload.copy(targets = remaining, preservedCopyByCloudId = shrunkPreserved),
-                    )
-                    opDao.updatePayloadAndState(
-                        opId = op.opId,
-                        payloadJson = shrunkJson,
-                        state = nextState,
-                        retryCount = nextRetryCount,
-                        updatedAtMs = System.currentTimeMillis(),
-                    )
-                }
-            }
-            if (anyChanged) {
-                reconciler.reconcile()
             }
         }
     }
@@ -512,6 +371,12 @@ class SafeDeleteCoordinator(
             settingsStore.current().useDirectDeleteIfGranted,
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager(),
         )
+        if (!permitsProtectedDeletion(
+                settingsStore.current().protectCloudOriginals, DeleteMode.LOCAL_ONLY, route, rawLocalOnlyCandidates.isNotEmpty(),
+            )
+        ) {
+            return DeleteExecutionResult.Blocked("原件保护已开启，仅允许直接释放已验证的本地副本")
+        }
         if (route == LocalDeleteRoute.BLOCKED) {
             return DeleteExecutionResult.Blocked("无法安全释放。云相册需 Android 11 以上、所有文件访问权限及直接释放开关")
         }
@@ -862,20 +727,9 @@ class SafeDeleteCoordinator(
         )
     }
 
-    /**
-     * P0-4 safe copy selector for Xiaomi native cloud release:
-     * - NEVER releases copies inside `PRESERVED_LOCAL_FOLDER` (`云翼本地保留`).
-     * - If duplicate copies exist across folders, targets copies in stock-synced folders first
-     *   (or primary copy only) so independent copies in WeChat/unsynced folders are NOT destroyed!
-     */
     private suspend fun resolveLocalCopiesForGalleryRelease(item: UnifiedMediaItem): List<LocalMediaEntity> {
-        val (allCopies, _) = resolveLocalEntities(listOf(item))
-        val nonPreserved = allCopies.filterNot { isPreservedLocalLocation(it.relativePath, it.bucketName) }
-        if (nonPreserved.size <= 1) return nonPreserved
-        val stockSynced = nonPreserved.filter { isStockSyncedFolder(it.relativePath, it.bucketName) }
-        if (stockSynced.isNotEmpty()) return stockSynced
-        val primary = nonPreserved.firstOrNull { it.mediaStoreId == item.primaryLocalId }
-        return listOfNotNull(primary ?: nonPreserved.firstOrNull())
+        val (selected, _) = resolveLocalEntities(listOf(item))
+        return selected.filterNot { isPreservedLocalLocation(it.relativePath, it.bucketName) }
     }
 
     private suspend fun fetchCloudThumbBestEffort(cloudThumbUrl: String?): ByteArray? {
@@ -998,7 +852,7 @@ class SafeDeleteCoordinator(
         }
 
         val (cloudEntities, unifiedIdByCloudId) = resolveCloudEntities(itemsReadyForCloudDelete)
-        if (cloudEntities.isEmpty()) {
+        if (cloudEntities.size != itemsReadyForCloudDelete.size) {
             reconciler.reconcile()
             return DeleteExecutionResult.Blocked(
                 preDeleteFailures.firstOrNull() ?: "未找到对应的云端文件记录",
@@ -1013,15 +867,9 @@ class SafeDeleteCoordinator(
         val affectedUnifiedIds = itemsReadyForCloudDelete.map { it.unifiedId }
         updateSyncStatusChunked(affectedUnifiedIds, SyncStatus.DELETING_CLOUD)
 
-        // P0-6: keepOutboxOnZeroSuccess = false so an immediate complete failure (0 deleted) NEVER
-        // queues a surprise future background cloud deletion behind the user's back!
-        val cloudResult = executeCloudTrashWithOutbox(
-            primaryUnifiedId = affectedUnifiedIds.first(),
+        val cloudResult = executeConfirmedCloudTrash(
             cloudEntities = cloudEntities,
             preservedCopyByCloudId = preservedCopyByCloudId,
-            deleteMode = DeleteMode.CLOUD_ONLY,
-            localAlreadyDeleted = false,
-            keepOutboxOnZeroSuccess = false,
         )
         cancelledRemaining += cloudResult.cancelledCount
 
@@ -1056,7 +904,7 @@ class SafeDeleteCoordinator(
      * 2. While copying to `Pictures/云翼本地保留/` or `Movies/云翼本地保留/`, computes streaming SHA-1,
      *    fsyncs the destination file descriptor, verifies EXACT SHA-1 parity with `source.sha1`,
      *    asserts `IS_PENDING = 0` update succeeds (`> 0`), and performs a post-publish read-back check!
-     * 3. Returns `(PreservedCopyRef?, errorMessage?)` so any Outbox retry re-verifies the copy first.
+     * 3. Returns `(PreservedCopyRef?, errorMessage?)` for one more check before deletion.
      */
     private suspend fun preserveLocalCopyBeforeGalleryCloudDelete(
         item: UnifiedMediaItem,
@@ -1267,6 +1115,9 @@ class SafeDeleteCoordinator(
 
         val (localEntities, unifiedIdByLocalId) = resolveLocalEntities(localItems)
         val (cloudEntities, unifiedIdByCloudId) = resolveCloudEntities(cloudItems)
+        if (cloudEntities.size != cloudItems.size) {
+            return DeleteExecutionResult.Blocked("云端文件已变化，请刷新后重新选择")
+        }
         val affectedUnifiedIds = items.map { it.unifiedId }
 
         updateSyncStatusChunked(affectedUnifiedIds, SyncStatus.DELETING_BOTH)
@@ -1277,12 +1128,8 @@ class SafeDeleteCoordinator(
                 reconciler.reconcile()
                 return DeleteExecutionResult.Blocked("未找到可删除的本地或云端文件")
             }
-            val cloudResult = executeCloudTrashWithOutbox(
-                primaryUnifiedId = affectedUnifiedIds.first(),
+            val cloudResult = executeConfirmedCloudTrash(
                 cloudEntities = cloudEntities,
-                deleteMode = DeleteMode.BOTH,
-                localAlreadyDeleted = false,
-                keepOutboxOnZeroSuccess = false,
             )
             resetSyncStatuses(affectedUnifiedIds)
             reconciler.reconcile()
@@ -1465,11 +1312,14 @@ class SafeDeleteCoordinator(
                 val isVideo = entity.mediaKind == MediaKind.VIDEO.name
                 val canCheckSlim = (!isVideo && LocalSlimmer.isExifReadableImage(entity.displayName, entity.mimeType, entity.mediaKind)) ||
                     (isVideo && LocalSlimmer.isSlimDetectableVideo(entity.displayName, entity.mimeType, entity.mediaKind))
-                val liveSlimSha1 = if (canCheckSlim) {
-                    LocalSlimmer.detectSlimSha1(context, uri, isVideo = isVideo)
-                } else {
-                    null
+                val inspection = if (canCheckSlim) LocalSlimmer.inspectSlimMetadata(context, uri, isVideo) else null
+                if (inspection == SlimDetectState.Unsupported || entity.slimCheckPending) {
+                    db.localMediaDao().deferSlimCheck(entity.mediaStoreId, entity.scanGeneration)
+                    markedAnySlim = true
+                    failedReasons.add("${entity.displayName}：未能检查缩略图标记，已保留文件")
+                    continue
                 }
+                val liveSlimSha1 = (inspection as? SlimDetectState.Found)?.originalSha1
                 if (liveSlimSha1 != null) {
                     db.localMediaDao().markSlimmed(
                         mediaStoreId = entity.mediaStoreId,
@@ -1482,9 +1332,9 @@ class SafeDeleteCoordinator(
                     continue
                 }
                 val liveSize = queryLiveUriSizeBytes(uri)
-                if (liveSize > 0L && entity.sizeBytes > 0L && liveSize < entity.sizeBytes) {
+                if (liveSize <= 0L || liveSize != entity.sizeBytes) {
                     failedReasons.add(
-                        "${entity.displayName}: 本地文件体积已缩小（$liveSize < ${entity.sizeBytes}），可能已被系统优化为缩略图，已禁止移入系统回收站",
+                        "${entity.displayName}: 本地文件大小已变化或无法核对，已禁止移入系统回收站",
                     )
                     continue
                 }
@@ -1498,6 +1348,11 @@ class SafeDeleteCoordinator(
             verifiedLocalEntities
         }
 
+        if (settingsStore.current().protectCloudOriginals) {
+            resetSyncStatuses(affectedUnifiedIds)
+            reconciler.reconcile()
+            return DeleteExecutionResult.Blocked("原件保护已开启，已阻止系统回收站操作")
+        }
         if (finalTrashEntities.isEmpty()) {
             resetSyncStatuses(affectedUnifiedIds)
             reconciler.reconcile()
@@ -1613,16 +1468,14 @@ class SafeDeleteCoordinator(
         if (cloudRowSha1 == null || localSha1 != cloudRowSha1) {
             return "云端索引 SHA-1 与本地不一致，已拦截释放" to false
         }
-        if (remoteSha1 == null) {
-            val verified = try {
-                verifier.verifyOriginal(downloadSpec, item.sizeBytes, localSha1) { cancelRequested.get() }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            }
-            if (!verified) return "未能完整下载并核对云端原件，已保留本地文件" to false
+        val verified = try {
+            verifier.verifyOriginal(downloadSpec, item.sizeBytes, localSha1) { cancelRequested.get() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
+        if (!verified) return "未能完整下载并核对云端原件，已保留本地文件" to false
         return null to false
     }
 
@@ -1632,143 +1485,60 @@ class SafeDeleteCoordinator(
         val cancelledCount: Int = 0,
     )
 
-    private suspend fun executeCloudTrashWithOutbox(
-        primaryUnifiedId: String,
+    // A failed/aborted operation must never resume during a later refresh or login.
+    private suspend fun executeConfirmedCloudTrash(
         cloudEntities: List<CloudMediaEntity>,
         preservedCopyByCloudId: Map<String, PreservedCopyRef> = emptyMap(),
-        deleteMode: DeleteMode = DeleteMode.CLOUD_ONLY,
-        localAlreadyDeleted: Boolean = false,
-        keepOutboxOnZeroSuccess: Boolean = false,
     ): CloudTrashOutcome {
-        val targets = cloudEntities.distinctBy { it.cloudFileId }.map { entity ->
-            val recordType = if (entity.mediaKind == MediaKind.VIDEO.name) {
-                CloudRecordType.VIDEO
-            } else {
-                CloudRecordType.PIC
-            }
-            CloudDeleteTarget(id = entity.cloudFileId, type = recordType)
-        }
-
-        val engineName = cloudProvider.engineMode.name
+        val engine = cloudProvider.engineMode
         val owner = currentOwner() ?: return CloudTrashOutcome(emptyList(), listOf("登录已失效，请重新确认"))
-        val payload = PendingCloudDeletePayload(
-            owner = owner,
-            targets = targets.map { PendingCloudTarget(id = it.id, wireType = it.type.wireValue) },
-            engineMode = engineName,
-            preservedCopyByCloudId = preservedCopyByCloudId,
-            deleteMode = deleteMode.name,
-            localAlreadyDeleted = localAlreadyDeleted,
-        )
-        val payloadJson = json.encodeToString(PendingCloudDeletePayload.serializer(), payload)
-        val opId = db.pendingOperationDao().insert(
-            PendingOperationEntity(
-                unifiedId = primaryUnifiedId,
-                opType = OP_TYPE_DELETE_CLOUD,
-                state = STATE_IN_PROGRESS,
-                payloadJson = payloadJson,
-                retryCount = 0,
-                updatedAtMs = System.currentTimeMillis(),
-            ),
-        )
-
-        // R2-NEW-4: Chunk cloud deletions so cooperative cancel stops remaining chunks cleanly
-        // without ever queuing user-cancelled items into the background Outbox.
-        val chunkSize = if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY) 5 else 20
-        val chunks = targets.chunked(chunkSize)
-        val succeededCloudIds = mutableListOf<String>()
-        val failedCloudIds = LinkedHashSet<String>()
-        val errorMessages = mutableListOf<String>()
-        var cancelledCount = 0
-        var processedCount = 0
-
-        try {
-            for ((chunkIdx, chunk) in chunks.withIndex()) {
-                if (cancelRequested.get() || currentOwner() != owner || cloudProvider.engineMode.name != engineName) {
-                    cancelledCount = targets.size - processedCount
-                    break
-                }
-                _deleteProgress.value = DeleteProgressSnapshot(
-                    phase = DeleteProgressPhase.DELETING_CLOUD,
-                    completed = processedCount,
-                    total = targets.size,
-                )
-                try {
-                    val batchResult = cloudProvider.moveToTrash(chunk)
-                    if (batchResult.succeededIds.isNotEmpty()) {
-                        markCloudTrashedChunked(batchResult.succeededIds)
-                        succeededCloudIds.addAll(batchResult.succeededIds)
-                    }
-                    val chunkSucceededSet = batchResult.succeededIds.toSet()
-                    for (t in chunk) {
-                        if (t.id !in chunkSucceededSet) {
-                            failedCloudIds.add(t.id)
-                        }
-                    }
-                    for (f in batchResult.failures) {
-                        errorMessages.add("云端删除失败(${f.recordId}): ${f.message ?: "err=${f.errCode}"}")
-                    }
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    for (t in chunk) {
-                        failedCloudIds.add(t.id)
-                    }
-                    errorMessages.add("云端移入回收站失败：${e.message ?: "网络或鉴权异常"}")
-                    // Keep remaining unexecuted chunks out of silent retries if cancelled or on hard auth error.
-                    if (cancelRequested.get()) {
-                        cancelledCount = targets.size - (processedCount + chunk.size)
-                        break
-                    }
-                    // Queue remaining unexecuted chunks only when keepOutboxOnZeroSuccess (BOTH mode after local delete).
-                    if (keepOutboxOnZeroSuccess) {
-                        for (laterIdx in (chunkIdx + 1) until chunks.size) {
-                            for (t in chunks[laterIdx]) {
-                                failedCloudIds.add(t.id)
-                            }
-                        }
-                    }
-                    break
-                }
-                processedCount += chunk.size
-                _deleteProgress.value = DeleteProgressSnapshot(
-                    phase = DeleteProgressPhase.DELETING_CLOUD,
-                    completed = processedCount,
-                    total = targets.size,
-                )
-            }
-
-            // Only retain genuinely FAILED (never user-cancelled!) targets in Outbox.
-            val retryableTargets = payload.targets.filter { it.id in failedCloudIds }
-            if (retryableTargets.isEmpty()) {
-                db.pendingOperationDao().deleteById(opId)
-            } else if (succeededCloudIds.isEmpty() && !keepOutboxOnZeroSuccess) {
-                // P0-6: Complete failure before any cloud item was deleted -> delete Outbox entry
-                // so user gets an honest failure notice and nothing silently fires later!
-                db.pendingOperationDao().deleteById(opId)
-            } else {
-                val retryIds = retryableTargets.mapTo(HashSet()) { it.id }
-                val shrunkPreserved = preservedCopyByCloudId.filterKeys { it in retryIds }
-                val shrunkJson = json.encodeToString(
-                    PendingCloudDeletePayload.serializer(),
-                    payload.copy(targets = retryableTargets, preservedCopyByCloudId = shrunkPreserved),
-                )
-                db.pendingOperationDao().updatePayloadAndState(
-                    opId = opId,
-                    payloadJson = shrunkJson,
-                    state = STATE_FAILED,
-                    retryCount = 1,
-                    updatedAtMs = System.currentTimeMillis(),
-                )
-            }
-
-            return CloudTrashOutcome(
-                succeededCloudIds = succeededCloudIds,
-                errorMessages = errorMessages,
-                cancelledCount = cancelledCount,
+        val succeeded = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+        var processed = 0
+        val targets = cloudEntities.distinctBy { it.cloudFileId }
+        fun mayDelete() = !settingsStore.current().protectCloudOriginals && !cancelRequested.get() &&
+            currentOwner() == owner && cloudProvider.engineMode == engine
+        for (chunk in targets.chunked(if (engine == CloudEngineMode.XIAOMI_GALLERY) 5 else 20)) {
+            if (!mayDelete()) break
+            _deleteProgress.value = DeleteProgressSnapshot(
+                phase = DeleteProgressPhase.DELETING_CLOUD, completed = processed, total = targets.size,
             )
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            runCatching { db.pendingOperationDao().deleteById(opId) }
-            throw e
+            val requests = chunk.mapNotNull { selected ->
+                val id = selected.cloudFileId
+                val live = db.cloudMediaDao().getById(id)
+                val copy = preservedCopyByCloudId[id]
+                if (live == null || live.isInTrash || live.sizeBytes != selected.sizeBytes ||
+                    live.parentFolderId != selected.parentFolderId || live.fileName != selected.fileName ||
+                    live.sha1 != selected.sha1 || live.mediaKind != selected.mediaKind ||
+                    (copy != null && !verifyPreservedUriIntact(Uri.parse(copy.uri), copy.sizeBytes, copy.sha1))
+                ) {
+                    errors.add("${selected.fileName}：云端记录或本地保留副本已变化，已中止删除")
+                    return@mapNotNull null
+                }
+                val type = if (selected.mediaKind == MediaKind.VIDEO.name) CloudRecordType.VIDEO else CloudRecordType.PIC
+                CloudDeleteTarget(id = id, type = type)
+            }
+            if (requests.size != chunk.size || !mayDelete() || !currentCoroutineContext().isActive) break
+            try {
+                val result = cloudProvider.moveToTrash(requests)
+                val confirmed = requests.map { it.id }.filter { it in result.succeededIds }
+                if (confirmed.isNotEmpty()) {
+                    markCloudTrashedChunked(confirmed)
+                    succeeded.addAll(confirmed)
+                }
+                processed += requests.size
+                if (confirmed.size != requests.size) {
+                    errors.add("部分云端项目未确认删除，已停止。请刷新核对，后台不会重试")
+                    break
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                errors.add("未确认云端删除结果，请刷新核对，后台不会重试")
+                break
+            }
         }
+        return CloudTrashOutcome(succeeded, errors, targets.size - processed)
     }
 
     private suspend fun resolveLocalEntities(
@@ -1779,64 +1549,18 @@ class SafeDeleteCoordinator(
         val unifiedIdByLocalId = HashMap<Long, String>()
 
         for (item in items) {
-            val sha1 = item.sha1?.trim()?.lowercase()
-            val resolved: List<LocalMediaEntity> = when (item.displayState) {
-                DisplayState.BOTH -> {
-                    val matched = if (!sha1.isNullOrEmpty()) {
-                        localDao.getActiveBySha1(sha1).filter {
-                            !it.isTrashed && it.sizeBytes == item.sizeBytes && !it.isSlimThumbnail
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    if (matched.isNotEmpty()) {
-                        matched
-                    } else {
-                        // P0-4: NEVER blindly fall back to primaryLocalId on BOTH items if edited/drifted!
-                        val candidate = item.primaryLocalId?.let { localDao.getById(it) }
-                        if (candidate != null &&
-                            !candidate.isTrashed &&
-                            !candidate.isSlimThumbnail &&
-                            candidate.sizeBytes == item.sizeBytes &&
-                            (sha1.isNullOrEmpty() || candidate.sha1.equals(sha1, ignoreCase = true))
-                        ) {
-                            listOf(candidate)
-                        } else {
-                            emptyList()
-                        }
-                    }
-                }
-                DisplayState.CLOUD_ONLY -> {
-                    // P0-3: Only resolve verified EXIF/MP4 slim thumbnails for CLOUD_ONLY items.
-                    val candidate = item.primaryLocalId?.let { localDao.getById(it) }
-                    if (candidate != null && !candidate.isTrashed && candidate.isSlimThumbnail) {
-                        listOf(candidate)
-                    } else {
-                        emptyList()
-                    }
-                }
-                DisplayState.LOCAL_ONLY -> {
-                    val matched = if (!sha1.isNullOrEmpty()) {
-                        localDao.getActiveBySha1(sha1).filter {
-                            !it.isTrashed && it.sizeBytes == item.sizeBytes && !it.isSlimThumbnail
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    if (matched.isNotEmpty()) {
-                        matched
-                    } else {
-                        listOfNotNull(
-                            item.primaryLocalId?.let { localDao.getById(it) }
-                                ?.takeIf { !it.isTrashed && !it.isSlimThumbnail },
-                        )
-                    }
-                }
+            val id = item.primaryLocalId ?: continue
+            val row = localDao.getById(id) ?: continue
+            if (row.isTrashed || row.slimCheckPending || row.contentUri != item.localContentUri) continue
+            if (item.displayState == DisplayState.CLOUD_ONLY) {
+                if (!row.isSlimThumbnail || item.sha1.isNullOrBlank() || !item.sha1.equals(row.sha1, true)) continue
+            } else {
+                if (row.isSlimThumbnail || row.sizeBytes != item.sizeBytes) continue
+                if (item.displayState == DisplayState.BOTH && item.sha1.isNullOrBlank()) continue
+                if (!item.sha1.isNullOrBlank() && !item.sha1.equals(row.sha1, true)) continue
             }
-            for (entity in resolved) {
-                entities[entity.mediaStoreId] = entity
-                unifiedIdByLocalId[entity.mediaStoreId] = item.unifiedId
-            }
+            entities[id] = row
+            unifiedIdByLocalId[id] = item.unifiedId
         }
         return entities.values.toList() to unifiedIdByLocalId
     }
@@ -1844,28 +1568,16 @@ class SafeDeleteCoordinator(
     private suspend fun resolveCloudEntities(
         items: List<UnifiedMediaItem>,
     ): Pair<List<CloudMediaEntity>, Map<String, String>> {
-        val cloudDao = db.cloudMediaDao()
         val entities = LinkedHashMap<String, CloudMediaEntity>()
-        val unifiedIdByCloudId = HashMap<String, String>()
-
+        val ids = HashMap<String, String>()
         for (item in items) {
-            val sha1 = item.sha1?.trim()?.lowercase()
-            val matched = if (!sha1.isNullOrEmpty()) {
-                cloudDao.getActiveBySha1(sha1).filter { it.sizeBytes == item.sizeBytes }
-            } else {
-                emptyList()
-            }
-            val resolved = if (matched.isNotEmpty()) {
-                matched
-            } else {
-                listOfNotNull(item.primaryCloudId?.let { cloudDao.getById(it) })
-            }
-            for (entity in resolved) {
-                entities[entity.cloudFileId] = entity
-                unifiedIdByCloudId[entity.cloudFileId] = item.unifiedId
-            }
+            val id = item.primaryCloudId ?: continue
+            val entity = db.cloudMediaDao().getById(id) ?: continue
+            if (!matchesSelectedCloud(item, entity)) continue
+            entities[id] = entity
+            ids[id] = item.unifiedId
         }
-        return entities.values.toList() to unifiedIdByCloudId
+        return entities.values.toList() to ids
     }
 
     private fun queryLiveUriSizeBytes(uri: Uri): Long {
@@ -1925,17 +1637,16 @@ class SafeDeleteCoordinator(
     companion object {
         private const val MAX_TRASH_REQUEST_BATCH = 200
         private const val SQL_IN_CHUNK_SIZE = 500
-        private const val MAX_OUTBOX_RETRIES = 5
         private const val COPY_BUFFER_BYTES = 256 * 1024
         private const val CLOUD_VERIFY_CONCURRENCY = 4
         private const val RELEASE_CHECKPOINT_BATCH = 15
-        private const val STALE_IN_PROGRESS_MS = 2L * 60L * 1000L
         internal const val PRESERVED_LOCAL_FOLDER = "云翼本地保留"
 
-        private const val OP_TYPE_DELETE_CLOUD = "DELETE_CLOUD"
-        private const val STATE_IN_PROGRESS = "IN_PROGRESS"
-        private const val STATE_FAILED = "FAILED"
-        private const val STATE_ABORTED = "ABORTED"
+
+        internal fun matchesSelectedCloud(item: UnifiedMediaItem, row: CloudMediaEntity): Boolean =
+            item.cloudCount == 1 && item.primaryCloudId == row.cloudFileId && !row.isInTrash &&
+                row.sizeBytes > 0 && row.sizeBytes == item.sizeBytes && row.mediaKind == item.mediaKind.name &&
+                !item.sha1.isNullOrBlank() && item.sha1.equals(row.sha1, ignoreCase = true)
 
         internal fun isPreservedLocalLocation(relativePath: String, bucketName: String): Boolean =
             relativePath.contains(PRESERVED_LOCAL_FOLDER) || bucketName == PRESERVED_LOCAL_FOLDER

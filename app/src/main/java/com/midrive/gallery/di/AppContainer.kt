@@ -145,8 +145,10 @@ class AppContainer(context: Context) : AppContainerApi {
 
     private val thumbnailGenerator: ThumbnailGenerator = ThumbnailGenerator(appContext)
 
+    private val originalVerifier = com.midrive.core.micloud.drive.MiKssDownloader(okHttpClient)
+
     private val safeDeleteCoordinator: SafeDeleteCoordinator = SafeDeleteCoordinator(
-        verifier = com.midrive.core.micloud.drive.MiKssDownloader(okHttpClient),
+        verifier = originalVerifier,
         context = appContext,
         db = database,
         cloudProvider = cloudProvider,
@@ -169,6 +171,7 @@ class AppContainer(context: Context) : AppContainerApi {
         reconciler = unifiedReconciler,
         thumbnailGenerator = thumbnailGenerator,
         safeDeleteCoordinator = safeDeleteCoordinator,
+        originalVerifier = originalVerifier,
         syncNotificationManager = syncNotificationManager,
         onClearCoilCaches = { clearCoilCaches() },
     ).also { repo ->

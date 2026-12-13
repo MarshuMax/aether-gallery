@@ -13,6 +13,8 @@ import com.midrive.gallery.data.sync.ReconcilerEngine
 import com.midrive.gallery.data.sync.SafeDeleteCoordinator
 import com.midrive.gallery.domain.AppSettings
 import com.midrive.gallery.domain.DisplayState
+import com.midrive.gallery.domain.DeleteMode
+import com.midrive.gallery.domain.permitsProtectedDeletion
 import com.midrive.gallery.domain.MediaKind
 import com.midrive.gallery.domain.LocalDeleteRoute
 import com.midrive.gallery.domain.localDeleteRoute
@@ -1509,6 +1511,78 @@ class ReconcilerLogicTest {
         assertTrue(item.isSlimThumbnail)
         assertEquals(localThumb.contentUri, item.localContentUri)
         assertEquals(9951L, item.primaryLocalId)
+    }
+
+    @Test
+    fun oldDownloadThumbnailIsSuppressedBeforeIndexAndLinkedAfterRefresh() {
+        val sha = "d02206ecfcb40c0f7ed82cbbe0b13768c19b2630"
+        val parsed = LocalSlimmer.parseXiaomiSlimSha1("""{"sha1":"$sha"}""")
+        assertEquals(sha, parsed)
+        val thumb = sampleLocal(3001, "IMG_20261108_155322.jpg", 66_142, parsed,
+            bucketName = "Download", isSlimThumbnail = true)
+        val cloud = sampleCloud("123", thumb.displayName, 4_200_000, sha)
+        for (heuristic in listOf(false, true)) {
+            assertTrue(ReconcilerEngine.reconcile(listOf(thumb), emptyList(),
+                enableOfficialThumbHeuristic = heuristic).isEmpty())
+            val linked = ReconcilerEngine.reconcile(listOf(thumb), listOf(cloud),
+                enableOfficialThumbHeuristic = heuristic).single()
+            assertEquals(DisplayState.CLOUD_ONLY.name, linked.displayState)
+            assertTrue(linked.isSlimThumbnail)
+            assertEquals(thumb.contentUri, linked.localContentUri)
+        }
+    }
+
+    @Test
+    fun unreadablePhotoAndVideoStayPendingEvenIfPreviouslyHashed() {
+        val pending = listOf(
+            sampleLocal(401, "one.jpg", 100_000, sampleSha1),
+            sampleLocal(402, "two.mp4", 99_000_000, null, mediaKind = MediaKind.VIDEO),
+        ).map { it.copy(slimCheckPending = true) }
+        assertTrue(ReconcilerEngine.reconcile(pending, emptyList()).isEmpty())
+        val original = sampleCloud("a", "one.jpg", 100_000, sampleSha1)
+        val row = ReconcilerEngine.reconcile(pending, listOf(original)).single()
+        assertEquals(DisplayState.CLOUD_ONLY.name, row.displayState)
+        assertNull(row.primaryLocalId)
+        val checked = pending.map { it.copy(slimCheckPending = false) }
+        val ready = ReconcilerEngine.reconcile(checked, listOf(original))
+        assertEquals(setOf(DisplayState.BOTH.name, DisplayState.LOCAL_ONLY.name), ready.map { it.displayState }.toSet())
+    }
+
+    @Test
+    fun thumbnailSizeAloneCannotHideSmallOriginals() {
+        val local = listOf(
+            sampleLocal(401, "small.jpg", 23_012, sampleSha1),
+            sampleLocal(402, "small.png", 32_999, null),
+        )
+        val rows = ReconcilerEngine.reconcile(local, emptyList())
+        assertEquals(2, rows.size)
+        assertTrue(rows.all { !it.isSlimThumbnail && it.displayState == DisplayState.LOCAL_ONLY.name })
+    }
+
+    @Test
+    fun protectionStartsEnabledAndPermitsOnlyVerifiedDirectLocalRelease() {
+        assertTrue(AppSettings().protectCloudOriginals)
+        for (mode in DeleteMode.entries) for (route in LocalDeleteRoute.entries) {
+            assertFalse(permitsProtectedDeletion(true, mode, route, hasUnbacked = true))
+            assertEquals(mode == DeleteMode.LOCAL_ONLY && route == LocalDeleteRoute.DIRECT,
+                permitsProtectedDeletion(true, mode, route, hasUnbacked = false))
+        }
+        assertTrue(permitsProtectedDeletion(false, DeleteMode.CLOUD_ONLY, LocalDeleteRoute.BLOCKED, false))
+    }
+
+    @Test
+    fun duplicateAcrossAlbumsAndChangedCloudRecordsCannotBeDeletedByHash() {
+        val item = sampleUnified("1", DisplayState.BOTH, 1_200_000)
+        val selected = sampleCloud("cloud_1", item.displayName, item.sizeBytes, sampleSha1)
+        assertTrue(SafeDeleteCoordinator.matchesSelectedCloud(item, selected))
+        val other = selected.copy(cloudFileId = "different", bucketName = "Screenshots")
+        val grouped = ReconcilerEngine.reconcile(emptyList(), listOf(selected, other)).single().toDomain()
+        assertEquals(2, grouped.cloudCount)
+        for (row in listOf(selected, other)) assertFalse(SafeDeleteCoordinator.matchesSelectedCloud(grouped, row))
+        for (row in listOf(other, selected.copy(isInTrash = true), selected.copy(sha1 = otherSha1),
+            selected.copy(sizeBytes = item.sizeBytes - 1), selected.copy(sha1 = null))) {
+            assertFalse(SafeDeleteCoordinator.matchesSelectedCloud(item, row))
+        }
     }
 
     private fun sampleUnified(

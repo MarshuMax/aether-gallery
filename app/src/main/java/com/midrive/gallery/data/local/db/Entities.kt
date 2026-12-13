@@ -1,5 +1,6 @@
 package com.midrive.gallery.data.local.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -38,6 +39,8 @@ data class LocalMediaEntity(
     val isTrashed: Boolean,
     val scanGeneration: Long,
     val isSlimThumbnail: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val slimCheckPending: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val mediaGeneration: Long = 0L,
 )
 
 @Entity(

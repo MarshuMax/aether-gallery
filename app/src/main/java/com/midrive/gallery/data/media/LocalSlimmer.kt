@@ -1,5 +1,7 @@
 package com.midrive.gallery.data.media
 
+import com.midrive.gallery.rust.SlimDetectState
+import com.midrive.gallery.rust.AetherNative
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -227,37 +229,24 @@ object LocalSlimmer {
         }
     }
 
-    /**
-     * Lightweight check used by `MediaStoreScanner` ONLY on new/changed images (<= 4 MiB, JPEG/PNG/WebP/HEIC;
-     * Rust `pread64` reads only the first few KB of EXIF headers in ~0.05 ms) and MP4/MOV videos
-     * (<= 256 MiB, O(1) Rust `moov/udta/meta` `MiCloudSHA1` seek).
-     *
-     * Uses Rust tri-state detection so normal non-slim photos never suffer redundant Java `ExifInterface` I/O!
-     */
-    fun detectSlimSha1(context: Context, uri: Uri, isVideo: Boolean = false): String? {
-        if (com.midrive.gallery.rust.AetherNative.isAvailable) {
+    // An unreadable header is not proof of an original. Keep it pending until a later scan.
+    fun inspectSlimMetadata(context: Context, uri: Uri, isVideo: Boolean): SlimDetectState {
+        if (AetherNative.isAvailable) {
             val state = runCatching {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    com.midrive.gallery.rust.AetherNative.detectSlimSha1FdTriState(pfd.fd)
+                    AetherNative.detectSlimSha1FdTriState(pfd.fd)
                 }
             }.getOrNull()
-            when (state) {
-                is com.midrive.gallery.rust.SlimDetectState.Found -> return state.originalSha1
-                is com.midrive.gallery.rust.SlimDetectState.NoneParsed -> return null
-                else -> Unit
-            }
+            if (state != null && state != SlimDetectState.Unsupported) return state
         }
-        if (isVideo) {
-            // AndroidX ExifInterface cannot parse MP4 MiCloudSHA1 boxes.
-            return null
-        }
+        if (isVideo) return SlimDetectState.Unsupported
         return try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                parseXiaomiSlimSha1(exif.getAttribute(ExifInterface.TAG_USER_COMMENT))
-            }
-        } catch (_: Throwable) {
-            null
+                val comment = ExifInterface(stream).getAttribute(ExifInterface.TAG_USER_COMMENT)
+                parseXiaomiSlimSha1(comment)?.let { SlimDetectState.Found(it) } ?: SlimDetectState.NoneParsed
+            } ?: SlimDetectState.Unsupported
+        } catch (_: Exception) {
+            SlimDetectState.Unsupported
         }
     }
 

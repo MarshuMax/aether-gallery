@@ -46,6 +46,7 @@ class SettingsStore(context: Context) {
         prefs.edit().putString("login_epoch", loginEpoch).apply()
         update {
             it.copy(
+                protectCloudOriginals = true,
                 autoBackupEnabled = false,
                 selectedBackupBuckets = emptySet(),
                 useDirectDeleteIfGranted = false,
@@ -58,7 +59,9 @@ class SettingsStore(context: Context) {
 
     fun update(transform: (AppSettings) -> AppSettings): AppSettings = synchronized(lock) {
         val raw = transform(_settings.value)
-        val sanitized = sanitize(raw)
+        val sanitized = sanitize(
+            if (raw.cloudEngineMode == _settings.value.cloudEngineMode) raw else raw.copy(protectCloudOriginals = true),
+        )
         saveToPrefs(sanitized)
         _settings.value = sanitized
         sanitized

@@ -326,7 +326,7 @@ fun TrashScreen(
                             isOperating = uiState.operatingItemId == item.id,
                             actionsEnabled = uiState.operatingItemId == null,
                             onRestore = { viewModel.restoreItem(item) },
-                            onPurgeClick = { itemToPurge = item },
+                            onPurgeClick = if (settings.protectCloudOriginals) null else ({ itemToPurge = item }),
                         )
                     }
 
@@ -363,7 +363,7 @@ fun TrashScreen(
 
     // Permanent purge confirmation dialog
     val pendingPurge = itemToPurge
-    if (pendingPurge != null) {
+    if (pendingPurge != null && !settings.protectCloudOriginals) {
         val semantics = LocalGallerySemantics.current
         AlertDialog(
             onDismissRequest = { itemToPurge = null },
@@ -409,7 +409,7 @@ private fun TrashItemCard(
     isOperating: Boolean,
     actionsEnabled: Boolean,
     onRestore: () -> Unit,
-    onPurgeClick: () -> Unit,
+    onPurgeClick: (() -> Unit)?,
 ) {
     val semantics = LocalGallerySemantics.current
     val (icon, iconTint, iconBg) = when (item.type) {
@@ -477,8 +477,8 @@ private fun TrashItemCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedButton(
-                    onClick = onPurgeClick,
-                    enabled = actionsEnabled,
+                    onClick = { onPurgeClick?.invoke() },
+                    enabled = actionsEnabled && onPurgeClick != null,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, semantics.danger.copy(alpha = 0.5f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -490,7 +490,7 @@ private fun TrashItemCard(
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("彻底删除", color = semantics.danger, style = MaterialTheme.typography.labelMedium)
+                    Text(if (onPurgeClick == null) "原件受保护" else "彻底删除", style = MaterialTheme.typography.labelMedium)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 FilledTonalButton(
