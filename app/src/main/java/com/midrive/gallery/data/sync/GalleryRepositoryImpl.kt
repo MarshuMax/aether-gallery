@@ -300,6 +300,7 @@ class GalleryRepositoryImpl(
             return@withContext Result.failure(IllegalArgumentException("userId 和 serviceToken 不能为空"))
         }
 
+        prepareLogin(cleanUserId)
         val previousSession = cloudProvider.currentSession()
         val session = MiAuthSession(
             userId = cleanUserId,
@@ -406,7 +407,27 @@ class GalleryRepositoryImpl(
             }
         }
 
+    private suspend fun prepareLogin(userId: String) {
+        val current = cloudProvider.currentSession()
+        if (current?.userId == userId) return
+        if (current != null) {
+            logout()
+        } else {
+            // Also recover a cleanup interrupted by process death after credentials were cleared.
+            safeDeleteCoordinator.clearPendingBatchesForSessionChange()
+            refreshMutex.withLock {
+                settingsStore.resetAccountSettings()
+                db.cloudMediaDao().deleteAll()
+                db.pendingOperationDao().deleteAll()
+                settingsStore.clearCloudSyncCache()
+                clearThumbnailCache()
+                reconciler.reconcile()
+            }
+        }
+    }
+
     private suspend fun finalizeAuthenticatedSession(session: MiAuthSession): AccountUiState {
+        prepareLogin(session.userId)
         secureTokenStore.saveSession(session)
         cloudProvider.updateSession(session)
         var quota: CloudQuota? = null
@@ -480,6 +501,8 @@ class GalleryRepositoryImpl(
         AutoBackupWorker.cancelAll(appContext)
         secureTokenStore.clearSession()
         cloudProvider.updateSession(null)
+        settingsStore.resetAccountSettings()
+        clearThumbnailCache()
         pendingSmsBootstraps.clear()
         safeDeleteCoordinator.clearPendingBatchesForSessionChange()
         cancelAndJoinBackfillJob()
@@ -531,7 +554,9 @@ class GalleryRepositoryImpl(
             }
             // Cancel backfill INSIDE refreshMutex so no in-flight refresh can respawn backfill before clearAll.
             cancelAndJoinBackfillJob()
-            settingsStore.update { it.copy(cloudEngineMode = mode) }
+            // A new destination requires fresh consent before any automatic uploads.
+            AutoBackupWorker.cancelAll(appContext)
+            settingsStore.update { it.copy(cloudEngineMode = mode, autoBackupEnabled = false) }
             settingsStore.clearCloudSyncCache(mode)
             db.cloudMediaDao().clearAll()
             reconciler.reconcile()
@@ -1356,9 +1381,7 @@ class GalleryRepositoryImpl(
         respectExclusionList: Boolean,
     ): Result<Int> =
         withContext(Dispatchers.IO) {
-            if (cloudProvider.currentSession() == null) {
-                return@withContext Result.failure(CloudException.Unauthorized())
-            }
+            val scope = backupScope() ?: return@withContext Result.failure(CloudException.Unauthorized())
             val uniqueIds = unifiedIds.distinct()
             if (uniqueIds.isEmpty()) {
                 return@withContext Result.success(0)
@@ -1445,6 +1468,7 @@ class GalleryRepositoryImpl(
                         processedIds.add(item.unifiedId)
                         try {
                             val outcome = uploadLocalUnifiedItem(
+                                scope = scope,
                                 item = item,
                                 respectExclusionList = respectExclusionList,
                                 folderIdCache = folderCache,
@@ -1537,20 +1561,26 @@ class GalleryRepositoryImpl(
         }
 
     internal suspend fun uploadLocalUnifiedItemSerialized(
+        scope: String,
         item: UnifiedMediaEntity,
         respectExclusionList: Boolean,
         folderIdCache: MutableMap<String, String>,
         suppressProgressNotification: Boolean = false,
     ): UploadItemOutcome = uploadMutex.withLock {
-        uploadLocalUnifiedItem(item, respectExclusionList, folderIdCache, suppressProgressNotification)
+        uploadLocalUnifiedItem(scope, item, respectExclusionList, folderIdCache, suppressProgressNotification)
     }
 
-    internal suspend fun uploadLocalUnifiedItem(
+    private suspend fun uploadLocalUnifiedItem(
+        scope: String,
         item: UnifiedMediaEntity,
         respectExclusionList: Boolean,
         folderIdCache: MutableMap<String, String>,
         suppressProgressNotification: Boolean = false,
     ): UploadItemOutcome = withContext(Dispatchers.IO) {
+        fun checkUploadScope() {
+            if (scope != backupScope()) throw kotlinx.coroutines.CancellationException("备份账号或引擎已切换")
+        }
+        checkUploadScope()
         // HARD SAFETY INVARIANT: NEVER upload slim/official thumbnails as new cloud originals!
         if (item.isSlimThumbnail) {
             db.unifiedMediaDao().updateSyncStatus(item.unifiedId, SyncStatus.IDLE.name, null)
@@ -1691,6 +1721,7 @@ class GalleryRepositoryImpl(
             )
         }
 
+        checkUploadScope()
         val activeEngine = cloudProvider.engineMode
         val reportFileProgress: (com.midrive.core.micloud.model.CloudUploadProgress) -> Unit = { progress ->
             val totalB = progress.totalBytes.takeIf { it > 0L } ?: item.sizeBytes
@@ -1744,6 +1775,7 @@ class GalleryRepositoryImpl(
 
             // P0-9: Prefer zero-copy Rust FD upload (`pread64`, 0 staging disk) for <= 8 MiB files;
             // larger photos/videos (> 8 MiB) stream via OkHttp KSS uploader (0 staging disk + live per-chunk byte progress).
+            checkUploadScope()
             val activeRawProvider = (cloudProvider as? RoutingCloudProvider)?.activeProvider() ?: cloudProvider
             val rustProvider = activeRawProvider as? RustCloudStorageProvider
             val uploadResult = if (rustProvider != null &&
@@ -1797,6 +1829,7 @@ class GalleryRepositoryImpl(
                 )
             }
 
+            checkUploadScope()
             val uploadedSha1 = uploadResult.sha1.ifBlank { sha1 }.lowercase()
             val uploadedSize = uploadResult.sizeBytes.takeIf { it > 0L } ?: item.sizeBytes
             if (localEntity != null && (uploadedSha1 != localEntity.sha1 || uploadedSize != localEntity.sizeBytes)) {
@@ -1820,6 +1853,7 @@ class GalleryRepositoryImpl(
                         val thumbsFolderId = folderIdCache.getOrPut("thumbs:$backupRoot") {
                             cloudProvider.ensureFolderPath(listOf(backupRoot, THUMBS_FOLDER_NAME))
                         }
+                        checkUploadScope()
                         cloudProvider.uploadBytes(
                             parentId = thumbsFolderId,
                             fileName = "$uploadedSha1.webp",
@@ -1834,6 +1868,7 @@ class GalleryRepositoryImpl(
                 null
             }
 
+            checkUploadScope()
             val now = System.currentTimeMillis()
             val cloudEntity = CloudMediaEntity(
                 cloudFileId = uploadResult.fileId,
@@ -2313,9 +2348,13 @@ class GalleryRepositoryImpl(
         }
     }.getOrNull()
 
+    internal fun backupScope(): String? = cloudProvider.currentSession()?.let {
+        "${settingsStore.sessionScope(it.userId)}_${cloudProvider.engineMode.name}"
+    }
+
     override fun enqueueAutoBackupNow() {
         val current = settingsStore.current()
-        AutoBackupWorker.enqueueOneTime(appContext, wifiOnly = current.wifiOnlyBackup)
+        AutoBackupWorker.enqueueOneTime(appContext, wifiOnly = current.wifiOnlyBackup, scope = backupScope() ?: return)
     }
 
     // -------------------------------------------------------------------------
@@ -2328,9 +2367,9 @@ class GalleryRepositoryImpl(
     override suspend fun executeDelete(
         items: List<UnifiedMediaItem>,
         mode: DeleteMode,
-        skipCloudVerification: Boolean,
+        directReleaseConfirmed: Boolean,
     ): DeleteExecutionResult = try {
-        val result = safeDeleteCoordinator.executeDelete(items, mode, skipCloudVerification)
+        val result = safeDeleteCoordinator.executeDelete(items, mode, directReleaseConfirmed)
         notifyDeleteResult(result)
         result
     } catch (e: Throwable) {
@@ -2459,6 +2498,7 @@ class GalleryRepositoryImpl(
             val updated = settingsStore.update(transform)
             AutoBackupWorker.syncPeriodicSchedule(
                 context = appContext,
+                scope = backupScope(),
                 enabled = updated.autoBackupEnabled,
                 wifiOnly = updated.wifiOnlyBackup,
             )

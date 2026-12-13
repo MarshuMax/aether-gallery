@@ -146,6 +146,7 @@ class AppContainer(context: Context) : AppContainerApi {
     private val thumbnailGenerator: ThumbnailGenerator = ThumbnailGenerator(appContext)
 
     private val safeDeleteCoordinator: SafeDeleteCoordinator = SafeDeleteCoordinator(
+        verifier = com.midrive.core.micloud.drive.MiKssDownloader(okHttpClient),
         context = appContext,
         db = database,
         cloudProvider = cloudProvider,
@@ -185,11 +186,15 @@ class AppContainer(context: Context) : AppContainerApi {
     override val repository: GalleryRepositoryApi
         get() = repositoryImpl
 
+    private fun cacheScope(): String? = cloudProvider.currentSession()?.let {
+        "${settingsStore.sessionScope(it.userId)}_${cloudProvider.engineMode.name}"
+    }
+
     override val imageLoader: ImageLoader by lazy {
         ImageLoader.Builder(appContext)
             .components {
-                add(CloudThumbnailFetcher.CloudThumbKeyer())
-                add(CloudThumbnailFetcher.Factory(appContext, cloudProvider))
+                add(CloudThumbnailFetcher.CloudThumbKeyer(::cacheScope))
+                add(CloudThumbnailFetcher.Factory(appContext, cloudProvider, ::cacheScope))
                 add(VideoFrameDecoder.Factory())
             }
             .memoryCache {

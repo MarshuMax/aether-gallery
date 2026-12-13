@@ -1,8 +1,6 @@
 package com.midrive.gallery.data.media
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -10,7 +8,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import com.midrive.gallery.data.local.db.LocalMediaEntity
 import com.midrive.gallery.domain.MediaKind
@@ -26,23 +23,9 @@ import java.util.Base64
 import java.util.UUID
 
 /**
- * Local storage release & photo slimmer compatible with Xiaomi Gallery (`com.miui.gallery 5.4.3.6`).
- *
- * Two complementary zero-trash mechanisms for HyperOS:
- * 1. **Xiaomi Native Cloud Release** ([releaseLocalForXiaomiNativeCloud], primary when
- *    `MANAGE_EXTERNAL_STORAGE` is granted):
- *    - Works for ALL media formats: JPG, PNG, HEIC, Motion Photos (`MVIMG_`), and MP4 videos.
- *    - Atomic same-directory rename to a dot-hidden non-media temp file (`.midrive_gc_<uuid>.tmp`)
- *      so `ExternalScanResolver` skips it (`"this is a hide path."` + `"not image/video"`).
- *    - Immediate 0-byte truncate (`RandomAccessFile.setLength(0L)`) freeing 100% of storage blocks
- *      and triggering `"File size is empty, skip!"`, followed by direct POSIX unlink (`File.delete()`)
- *      — never calling `MediaStore.createTrashRequest()`, `contentResolver.delete()`, or File Explorer.
- *    - Triggers `CleanFileScanner` on the old path so stock Xiaomi Gallery clears `localFile = ''`
- *      WITHOUT touching「最近删除」, switches the photo/video to official blue `☁️` cloud-only state,
- *      auto-downloads Xiaomi's official lightweight thumbnail, and shows native「更多 → 下载原文件」.
- * 2. **In-Place EXIF Slimming** ([slimJpegInPlace], fallback when `MANAGE_EXTERNAL_STORAGE` is absent):
- *    - Replaces local JPEG bytes IN-PLACE with a compact thumbnail carrying Xiaomi's native
- *      EXIF `UserComment` (`{"ext":"jpg","sha1":"<orig_sha1>"}`), zero delete and zero trash.
+ * Release requires explicit consent in SafeDeleteCoordinator. Stock Gallery's handling
+ * of a missing local file depends on the device and its sync settings. When native
+ * release is unavailable, JPEG slimming is allowed only with atomic replacement.
  */
 object LocalSlimmer {
 
@@ -93,7 +76,6 @@ object LocalSlimmer {
             val preservedMtimeSec: Long,
         ) : SlimOutcome()
 
-        data class NeedsWritePermission(val uri: Uri) : SlimOutcome()
         data class Skipped(val reason: String) : SlimOutcome()
         data class Failed(val reason: String) : SlimOutcome()
     }
@@ -235,27 +217,12 @@ object LocalSlimmer {
         }
     }
 
-    private fun hasMediaLocationPermission(context: Context): Boolean =
-        ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_MEDIA_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-
-    /**
-     * Releases a cloud-synced local media file (photo, Motion Photo, HEIC, or video) using Xiaomi
-     * HyperOS `CleanFileScanner`-compatible hide-rename + 0-byte truncate + direct unlink
-     * executed natively in Rust (`libaether_core.so`) with JVM fallback.
-     *
-     * Performs a mandatory local TOCTOU check against [localEntity] and [expectedCloudSha1]
-     * immediately before releasing: if the on-disk file was edited since the last scan and its
-     * live SHA-1 no longer matches the cloud copy, release is BLOCKED so edits are never lost.
-     */
+    // Size and mtime are indexing hints only. Always read the bytes before release.
     fun verifyLocalDiskFileUnchanged(
         diskFile: File,
         localEntity: LocalMediaEntity,
         expectedCloudSha1: String? = null,
         expectedCloudSizeBytes: Long = 0L,
-        forceLiveSha1: Boolean = false,
     ): String? {
         val currentDiskSize = diskFile.length()
         if (currentDiskSize <= 0L) {
@@ -269,18 +236,14 @@ object LocalSlimmer {
         if (expectedCloudSizeBytes > 0L && currentDiskSize != expectedCloudSizeBytes) {
             return "本地文件大小($currentDiskSize)与云端原件($expectedCloudSizeBytes)不一致，已中止释放"
         }
-        val currentDiskMtimeSec = diskFile.lastModified() / 1000L
-        val sizeDrifted = localEntity.sizeBytes > 0L && currentDiskSize != localEntity.sizeBytes
-        // Missing dateModifiedSec (<= 0) is treated as drifted so a live SHA-1 check is mandatory.
-        val mtimeDrifted = localEntity.dateModifiedSec <= 0L ||
-            kotlin.math.abs(currentDiskMtimeSec - localEntity.dateModifiedSec) > 2L
-        if (forceLiveSha1 || sizeDrifted || mtimeDrifted || localRowSha1 == null) {
-            val targetSha1 = expectedSha1 ?: localRowSha1
-            val liveSha1 = computeDiskFileSha1(diskFile)
-            if (sizeDrifted || targetSha1 == null || liveSha1 == null || liveSha1 != targetSha1) {
-                return "检测到本地文件在上次扫描后发生修改（大小或指纹已变化），已中止释放以保护未同步的新内容"
-            }
-        }
+        val targetSha1 = expectedSha1 ?: localRowSha1
+        if (targetSha1 == null || !SHA1_HEX_REGEX.matches(targetSha1) ||
+            (localEntity.sizeBytes > 0L && currentDiskSize != localEntity.sizeBytes)
+        ) return "本地文件大小或指纹异常，已保留原件"
+        val before = diskFile.lastModified()
+        if (computeDiskFileSha1(diskFile) != targetSha1 ||
+            diskFile.length() != currentDiskSize || diskFile.lastModified() != before
+        ) return "本地文件内容已变化或无法校验，已保留原件"
         return null
     }
 
@@ -291,7 +254,6 @@ object LocalSlimmer {
         expectedCloudSizeBytes: Long = 0L,
     ): String? {
         val uri = Uri.parse(localEntity.contentUri)
-        val forceLiveSha1 = !hasMediaLocationPermission(context)
         val diskPath = queryMediaStorePath(context, uri)
         val diskFile = diskPath?.let { File(it) }
         if (diskFile != null && diskFile.exists() && diskFile.isFile) {
@@ -300,7 +262,6 @@ object LocalSlimmer {
                 localEntity = localEntity,
                 expectedCloudSha1 = expectedCloudSha1,
                 expectedCloudSizeBytes = expectedCloudSizeBytes,
-                forceLiveSha1 = forceLiveSha1,
             )
         }
         val targetSha1 = expectedCloudSha1?.trim()?.lowercase()?.takeIf { it.length == 40 }
@@ -319,6 +280,7 @@ object LocalSlimmer {
         localEntity: LocalMediaEntity,
         expectedCloudSha1: String? = null,
         expectedCloudSizeBytes: Long = 0L,
+        mayCommit: () -> Boolean,
         notifyMediaScanner: Boolean = true,
     ): NativeReleaseOutcome {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !Environment.isExternalStorageManager()) {
@@ -335,21 +297,28 @@ object LocalSlimmer {
             return NativeReleaseOutcome.Unavailable("当前目录无直接写权限")
         }
 
-        // P0-4 + R2-NEW-2 TOCTOU guard: unconditionally verify size, SHA-1, and live disk state
-        // (forcing live SHA-1 when ACCESS_MEDIA_LOCATION is not granted) before releasing.
+        val identity = runCatching { android.system.Os.lstat(diskPath) }.getOrNull()
+            ?: return NativeReleaseOutcome.Failed("无法确认文件身份，已保留原件")
+        if (!android.system.OsConstants.S_ISREG(identity.st_mode)) {
+            return NativeReleaseOutcome.Failed("目标不是普通文件，已跳过")
+        }
         verifyLocalDiskFileUnchanged(
             diskFile = diskFile,
             localEntity = localEntity,
             expectedCloudSha1 = expectedCloudSha1,
             expectedCloudSizeBytes = expectedCloudSizeBytes,
-            forceLiveSha1 = !hasMediaLocationPermission(context),
         )?.let { driftError ->
             return NativeReleaseOutcome.Failed(driftError)
         }
 
         return try {
+            val current = android.system.Os.lstat(diskPath)
+            if (current.st_ino != identity.st_ino || current.st_dev != identity.st_dev ||
+                current.st_size != identity.st_size || current.st_ctime != identity.st_ctime ||
+                !mayCommit()
+            ) return NativeReleaseOutcome.Failed("文件或授权状态已变化，已停止释放")
             val freed = com.midrive.gallery.rust.AetherNative.releaseHideTruncateUnlink(diskFile.absolutePath)
-                ?: releaseFileViaHideTruncateUnlink(diskFile)
+                ?: (if (mayCommit()) releaseFileViaHideTruncateUnlink(diskFile) else null)
                 ?: return NativeReleaseOutcome.Unavailable("原子隐藏重命名未生效，将回退至原地瘦身")
 
             if (notifyMediaScanner) {
@@ -480,6 +449,7 @@ object LocalSlimmer {
         localEntity: LocalMediaEntity,
         originalSha1: String,
         preFetchedThumbBytes: ByteArray? = null,
+        mayCommit: () -> Boolean,
     ): SlimOutcome {
         val normalizedSha1 = originalSha1.trim().lowercase()
         if (!SHA1_HEX_REGEX.matches(normalizedSha1)) {
@@ -495,23 +465,9 @@ object LocalSlimmer {
         val uri = Uri.parse(localEntity.contentUri)
         val resolver = context.contentResolver
 
-        // P0-4 TOCTOU guard before slimming: verify live file matches originalSha1 / sizeBytes.
-        val preDiskPath = queryMediaStorePath(context, uri)
-        val preDiskFile = preDiskPath?.let { File(it) }
-        if (preDiskFile != null && preDiskFile.exists() && preDiskFile.isFile) {
-            verifyLocalDiskFileUnchanged(
-                diskFile = preDiskFile,
-                localEntity = localEntity,
-                expectedCloudSha1 = normalizedSha1,
-                expectedCloudSizeBytes = localEntity.sizeBytes,
-            )?.let { driftErr ->
-                return SlimOutcome.Failed(driftErr)
-            }
-        } else {
-            val liveSha1 = computeUriSha1(context, uri)
-            if (liveSha1 == null || liveSha1 != normalizedSha1) {
-                return SlimOutcome.Failed("检测到本地照片内容已变化，已中止原地瘦身以保护未同步原图")
-            }
+        val diskFile = queryMediaStorePath(context, uri)?.let { File(it) }
+        if (diskFile == null || !diskFile.isFile || !diskFile.canWrite() || !mayCommit()) {
+            return SlimOutcome.Skipped("无法安全替换文件，已保留原图")
         }
 
         val workDir = File(context.cacheDir, "slim_work").apply { mkdirs() }
@@ -574,67 +530,19 @@ object LocalSlimmer {
                 return SlimOutcome.Skipped("缩略图体积未小于原图，已保留原图")
             }
 
-            // 5. Atomically replace target file IN-PLACE (zero delete, zero .trashed-).
-            val diskPath = preDiskPath ?: queryMediaStorePath(context, uri)
-            val diskFile = diskPath?.let { File(it) }
-            val originalMtimeMs = diskFile?.lastModified()?.takeIf { it > 0L }
+            // Verify the current original after generating the thumbnail and before committing.
+            val originalMtimeMs = diskFile.lastModified().takeIf { it > 0L }
                 ?: (localEntity.dateModifiedSec * 1000L).takeIf { it > 0L }
                 ?: localEntity.dateTakenMs
-
-            val canWriteDirectDisk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                Environment.isExternalStorageManager() &&
-                diskFile != null &&
-                diskFile.exists() &&
-                diskFile.canWrite()
-
-            if (canWriteDirectDisk) {
-                val replacedAtomically = atomicReplaceOnDisk(
-                    targetFile = diskFile,
-                    sourceFile = tempFile,
-                    preservedMtimeMs = originalMtimeMs,
-                )
-                if (!replacedAtomically) {
-                    return SlimOutcome.Failed("原子替换缩略图失败（可能存储空间不足），原图已完整保留")
-                }
-                MediaScannerConnection.scanFile(
-                    context.applicationContext,
-                    arrayOf(diskFile.absolutePath),
-                    arrayOf("image/jpeg"),
-                    null,
-                )
-            } else {
-                val targetDir = diskFile?.parentFile ?: Environment.getExternalStorageDirectory()
-                if (!hasEnoughFreeSpace(targetDir, newSize)) {
-                    return SlimOutcome.Failed("存储空间不足，已中止原地瘦身以保护原图")
-                }
-                try {
-                    val copiedBytes = resolver.openOutputStream(uri, "wt")?.use { out ->
-                        val n = FileInputStream(tempFile).use { input ->
-                            input.copyTo(out, COPY_BUFFER_BYTES)
-                        }
-                        out.flush()
-                        n
-                    } ?: return SlimOutcome.Failed("无法打开本地文件写入流")
-                    if (copiedBytes != newSize) {
-                        return SlimOutcome.Failed("缩略图写入字节数不完整($copiedBytes / $newSize)")
-                    }
-                } catch (_: SecurityException) {
-                    return SlimOutcome.NeedsWritePermission(uri)
-                }
-                if (diskFile != null && diskFile.exists()) {
-                    if (originalMtimeMs > 0L) {
-                        runCatching { diskFile.setLastModified(originalMtimeMs) }
-                    }
-                    MediaScannerConnection.scanFile(
-                        context.applicationContext,
-                        arrayOf(diskFile.absolutePath),
-                        arrayOf("image/jpeg"),
-                        null,
-                    )
-                }
+            verifyLocalDiskFileUnchanged(diskFile, localEntity, normalizedSha1, localEntity.sizeBytes)
+                ?.let { return SlimOutcome.Failed(it) }
+            if (!mayCommit() || !atomicReplaceOnDisk(diskFile, tempFile, originalMtimeMs)) {
+                return SlimOutcome.Failed("无法安全替换缩略图，已停止瘦身")
             }
-
-            val finalSize = diskFile?.takeIf { it.exists() && it.length() > 0L }?.length() ?: newSize
+            MediaScannerConnection.scanFile(
+                context.applicationContext, arrayOf(diskFile.absolutePath), arrayOf("image/jpeg"), null,
+            )
+            val finalSize = diskFile.length()
             val savedBytes = (localEntity.sizeBytes - finalSize).coerceAtLeast(0L)
             return SlimOutcome.Success(
                 newSizeBytes = finalSize,
@@ -642,7 +550,7 @@ object LocalSlimmer {
                 preservedMtimeSec = (originalMtimeMs / 1000L).coerceAtLeast(localEntity.dateModifiedSec),
             )
         } catch (e: SecurityException) {
-            return SlimOutcome.NeedsWritePermission(uri)
+            return SlimOutcome.Failed("写入权限已变化，已停止瘦身")
         } catch (e: Exception) {
             return SlimOutcome.Failed("原地瘦身失败：${e.message ?: "未知 I/O 错误"}")
         } finally {
@@ -699,26 +607,8 @@ object LocalSlimmer {
                 )
                 true
             } else {
-                val targetDir = diskFile?.parentFile ?: Environment.getExternalStorageDirectory()
-                if (!hasEnoughFreeSpace(targetDir, sourceLen)) {
-                    return false
-                }
-                val written = context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                    val copied = FileInputStream(downloadedOriginalFile).use { input ->
-                        input.copyTo(out, COPY_BUFFER_BYTES)
-                    }
-                    out.flush()
-                    copied == sourceLen
-                } ?: false
-                if (written && diskFile != null && diskFile.exists()) {
-                    MediaScannerConnection.scanFile(
-                        context.applicationContext,
-                        arrayOf(diskFile.absolutePath),
-                        arrayOf(mimeType.ifBlank { "image/jpeg" }),
-                        null,
-                    )
-                }
-                written
+                // The repository can save a separate original. Never truncate the existing URI.
+                false
             }
         } catch (_: Throwable) {
             false
@@ -774,11 +664,17 @@ object LocalSlimmer {
         return usable >= requiredBytes + MIN_FREE_SPACE_HEADROOM_BYTES
     }
 
-    private fun atomicReplaceOnDisk(
+    internal fun atomicReplaceOnDisk(
         targetFile: File,
         sourceFile: File,
         preservedMtimeMs: Long,
     ): Boolean {
+        val valid = runCatching {
+            targetFile.isFile && sourceFile.isFile && sourceFile.length() > 0L &&
+                !java.nio.file.Files.isSymbolicLink(targetFile.toPath()) &&
+                !java.nio.file.Files.isSameFile(targetFile.toPath(), sourceFile.toPath())
+        }.getOrDefault(false)
+        if (!valid) return false
         if (com.midrive.gallery.rust.AetherNative.isAvailable) {
             // Rust nativeRestoreInPlace writes same-dir `.midrive_restore_<token>.tmp` + fsync + atomic rename.
             return com.midrive.gallery.rust.AetherNative.restoreInPlace(
@@ -787,31 +683,28 @@ object LocalSlimmer {
             )
         }
         val parentDir = targetFile.parentFile ?: return false
-        val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        val tmpFile = File(parentDir, ".midrive_restore_$token.tmp")
+        val expectedBytes = sourceFile.length()
+        val tmpFile = runCatching {
+            File.createTempFile(".midrive_restore_", ".tmp", parentDir)
+        }.getOrNull() ?: return false
         return try {
-            FileOutputStream(tmpFile, false).use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, COPY_BUFFER_BYTES)
-                }
+            FileOutputStream(tmpFile).use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out, COPY_BUFFER_BYTES) }
                 out.flush()
-                runCatching { out.fd.sync() }
+                out.fd.sync()
             }
-            if (tmpFile.length() != sourceFile.length()) {
-                runCatching { tmpFile.delete() }
-                return false
-            }
-            if (preservedMtimeMs > 0L) {
-                runCatching { tmpFile.setLastModified(preservedMtimeMs) }
-            }
-            if (!tmpFile.renameTo(targetFile)) {
-                runCatching { tmpFile.delete() }
-                return false
-            }
+            if (tmpFile.length() != expectedBytes || expectedBytes <= 0L) return false
+            if (preservedMtimeMs > 0L) tmpFile.setLastModified(preservedMtimeMs)
+            java.nio.file.Files.move(
+                tmpFile.toPath(), targetFile.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
             true
-        } catch (_: Throwable) {
-            runCatching { tmpFile.delete() }
+        } catch (_: Exception) {
             false
+        } finally {
+            runCatching { tmpFile.delete() }
         }
     }
 

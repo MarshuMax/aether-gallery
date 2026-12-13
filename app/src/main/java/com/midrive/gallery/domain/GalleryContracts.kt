@@ -114,6 +114,24 @@ data class DeletePlan(
     val hasUnbackedCloudOnlyItems: Boolean get() = cloudOnlyCount > 0
 }
 
+/** Shared by the sheet and coordinator. Permission alone never grants consent. */
+enum class LocalDeleteRoute { TRASH, DIRECT, BLOCKED }
+
+fun localDeleteRoute(
+    gallery: Boolean,
+    hasSynced: Boolean,
+    hasUnbacked: Boolean,
+    supportsTrash: Boolean,
+    directEnabled: Boolean,
+    allFiles: Boolean,
+): LocalDeleteRoute = when {
+    !supportsTrash -> LocalDeleteRoute.BLOCKED
+    !hasSynced -> LocalDeleteRoute.TRASH
+    gallery && (!directEnabled || !allFiles) -> LocalDeleteRoute.BLOCKED
+    directEnabled && allFiles && (gallery || !hasUnbacked) -> LocalDeleteRoute.DIRECT
+    else -> LocalDeleteRoute.TRASH
+}
+
 sealed class DeleteExecutionResult {
     data class Completed(
         val mode: DeleteMode,
@@ -124,6 +142,7 @@ sealed class DeleteExecutionResult {
         val freedBytes: Long = 0L,
         val cancelledRemainingCount: Int = 0,
         val hadUnbackedCloudOnly: Boolean = false,
+        val directlyDeleted: Boolean = false,
     ) : DeleteExecutionResult()
 
     /**
@@ -253,7 +272,7 @@ interface GalleryRepositoryApi {
     suspend fun executeDelete(
         items: List<UnifiedMediaItem>,
         mode: DeleteMode,
-        skipCloudVerification: Boolean = false,
+        directReleaseConfirmed: Boolean = false,
     ): DeleteExecutionResult
     fun cancelActiveDelete()
     suspend fun continueAfterLocalApproval(pendingBatchId: String, approved: Boolean): DeleteExecutionResult

@@ -109,6 +109,7 @@ data class CloudDownloadSpec(
     val postFormMeta: String? = null,
     val expireAtMs: Long? = null,
 ) {
+    override fun toString(): String = "CloudDownloadSpec(<redacted>)"
     val usesPostBody: Boolean get() = !postFormMeta.isNullOrEmpty()
 }
 

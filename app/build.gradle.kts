@@ -6,6 +6,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val previewInstall = providers.gradleProperty("aetherPreview").orNull == "true"
+
 android {
     namespace = "com.midrive.gallery"
     compileSdk = 35
@@ -14,8 +16,13 @@ android {
         applicationId = "com.midrive.gallery"
         minSdk = 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "2.4.0"
+        versionCode = 13
+        versionName = "2.4.1"
+        if (previewInstall) {
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
+        manifestPlaceholders["aetherLabel"] = if (previewInstall) "Aether 预览版" else "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -27,7 +34,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            // Sign the aligned APK externally. Never silently use the debug key for release.
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

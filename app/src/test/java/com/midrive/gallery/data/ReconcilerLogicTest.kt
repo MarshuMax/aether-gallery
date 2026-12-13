@@ -14,6 +14,9 @@ import com.midrive.gallery.data.sync.SafeDeleteCoordinator
 import com.midrive.gallery.domain.AppSettings
 import com.midrive.gallery.domain.DisplayState
 import com.midrive.gallery.domain.MediaKind
+import com.midrive.gallery.domain.LocalDeleteRoute
+import com.midrive.gallery.domain.localDeleteRoute
+import com.midrive.gallery.data.media.LocalSlimmer
 import com.midrive.gallery.domain.SyncStatus
 import com.midrive.gallery.domain.UnifiedMediaItem
 import org.junit.Assert.assertEquals
@@ -540,7 +543,8 @@ class ReconcilerLogicTest {
             result = nativeResult,
             engineMode = CloudEngineMode.XIAOMI_GALLERY,
         )
-        assertTrue(msg.contains("小米原生释放 18 项"))
+        assertTrue(msg.contains("已处理 18 项本地文件"))
+        assertFalse(msg.contains("云端原件完整保留"))
         assertTrue(msg.contains("150.0 MB"))
         assertTrue(msg.contains("已停止剩余 19 项"))
         assertFalse("Native release must NOT falsely claim system trash", msg.contains("系统回收站"))
@@ -832,6 +836,64 @@ class ReconcilerLogicTest {
         )
         assertEquals(2, oversizedResult.size)
         assertTrue(oversizedResult.any { it.displayState == DisplayState.LOCAL_ONLY.name })
+    }
+
+    @Test
+    fun sameSizeEditWithPreservedTimestampIsNotReleased() {
+        val file = java.io.File.createTempFile("aether", ".jpg")
+        try {
+            file.writeText("abc")
+            val hash = "a9993e364706816aba3e25717850c26c9cd0d89d"
+            val time = file.lastModified()
+            val row = sampleLocal(1, file.name, 3L, hash).copy(dateModifiedSec = time / 1000)
+            assertNull(LocalSlimmer.verifyLocalDiskFileUnchanged(file, row, hash, 3L))
+            file.writeText("abd")
+            assertTrue(file.setLastModified(time))
+            assertNotNull(LocalSlimmer.verifyLocalDiskFileUnchanged(file, row, hash, 3L))
+            assertEquals("abd", file.readText())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun galleryRequiresConsentAndAccessEvenForMixedBatches() {
+        for (mixed in listOf(false, true)) {
+            assertEquals(LocalDeleteRoute.BLOCKED, localDeleteRoute(true, true, mixed, true, false, true))
+            assertEquals(LocalDeleteRoute.BLOCKED, localDeleteRoute(true, true, mixed, true, true, false))
+            assertEquals(LocalDeleteRoute.DIRECT, localDeleteRoute(true, true, mixed, true, true, true))
+        }
+    }
+
+    @Test
+    fun unbackedOriginalsNeverUseDirectDeletion() {
+        assertEquals(LocalDeleteRoute.TRASH, localDeleteRoute(true, false, true, true, true, true))
+        assertEquals(LocalDeleteRoute.TRASH, localDeleteRoute(false, true, true, true, true, true))
+        assertEquals(LocalDeleteRoute.TRASH, localDeleteRoute(false, true, false, true, false, true))
+        assertEquals(LocalDeleteRoute.DIRECT, localDeleteRoute(false, true, false, true, true, true))
+        assertEquals(LocalDeleteRoute.BLOCKED, localDeleteRoute(false, true, false, false, true, true))
+    }
+
+    @Test
+    fun atomicReplacementKeepsOriginalOnInvalidInputAndCleansUp() {
+        val dir = java.nio.file.Files.createTempDirectory("aether-atomic").toFile()
+        try {
+            val target = java.io.File(dir, "original.jpg").apply { writeText("original") }
+            val staged = java.io.File(dir, "candidate.jpg")
+            val mtime = target.lastModified()
+            assertFalse(LocalSlimmer.atomicReplaceOnDisk(target, staged, mtime))
+            assertFalse(LocalSlimmer.atomicReplaceOnDisk(target, target, mtime))
+            staged.writeText("")
+            assertFalse(LocalSlimmer.atomicReplaceOnDisk(target, staged, mtime))
+            assertEquals("original", target.readText())
+            staged.writeText("replacement")
+            assertTrue(LocalSlimmer.atomicReplaceOnDisk(target, staged, mtime))
+            assertEquals("replacement", target.readText())
+            assertEquals(mtime, target.lastModified())
+            assertEquals(2, dir.listFiles()?.size)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     private fun sampleLocal(

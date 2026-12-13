@@ -195,7 +195,7 @@ fun QuotaBanner(
                     }
                     Text(
                         text = if (cloudEngineMode == CloudEngineMode.XIAOMI_GALLERY) {
-                            "保持系统小米相册开启云同步即可：本应用「仅删本地」采用小米原生云释放（先核验云端原件，再隐藏归零释放本地原图/视频、不进回收站），系统相册自动回显官方 ☁️ 缩略图且「更多 → 下载原文件」随时无损还原。"
+                            "仅删本地会先核验原件。直接释放不进系统回收站，请先用测试照片确认系统相册能回显并下载原图。"
                         } else {
                             "当前处于小米云盘模式：照片独立备份在 /PhotoVault/ 目录，与系统相册完全隔离，不关系统相册云同步也不会互相干扰。"
                         },
@@ -529,7 +529,7 @@ fun CloudEngineOptionCard(
     val isGallery = mode == CloudEngineMode.XIAOMI_GALLERY
     val title = if (isGallery) "小米云相册模式（推荐）" else "小米云盘模式（纯网盘）"
     val subtitle = if (isGallery) {
-        "直连 i.mi.com 云相册：上传后手机自带「小米相册」自动回显 20–30KB 低清缩略图，右下角可点「下载原图」；与官方相册共享云空间。"
+        "直连 i.mi.com 云相册，与系统相册共享云空间。缩略图回显和原图下载取决于设备与同步状态。"
     } else {
         "独立存储于小米云盘 /$backupRootFolderName/ 目录，与系统相册完全隔离，支持独立回收站与极速目录同步。"
     }
@@ -625,7 +625,7 @@ fun CloudEngineSwitcherSheet(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "双引擎随时无损切换，自动重新同步对应的云端照片索引",
+                    text = "切换后会重新同步照片列表，并关闭自动备份。请确认目标账号和相册后再开启。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

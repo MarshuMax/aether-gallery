@@ -1,5 +1,9 @@
 package com.midrive.gallery.ui.components
 
+import android.os.Build
+import android.os.Environment
+import com.midrive.gallery.domain.LocalDeleteRoute
+import com.midrive.gallery.domain.localDeleteRoute
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -68,6 +72,7 @@ import com.midrive.gallery.ui.util.toShortEngineLabel
 @Composable
 fun DeleteConfirmSheet(
     plan: DeletePlan,
+    directEnabled: Boolean,
     isDeleting: Boolean,
     blockedReason: String? = null,
     engineMode: CloudEngineMode = CloudEngineMode.XIAOMI_GALLERY,
@@ -75,7 +80,7 @@ fun DeleteConfirmSheet(
     focusedReleaseOnly: Boolean = false,
     onCancelDeleting: (() -> Unit)? = null,
     onDismiss: () -> Unit,
-    onConfirmDelete: (mode: DeleteMode, skipCloudVerification: Boolean) -> Unit,
+    onConfirmDelete: (mode: DeleteMode, directReleaseConfirmed: Boolean) -> Unit,
 ) {
     val semantics = LocalGallerySemantics.current
     val latestIsDeleting by androidx.compose.runtime.rememberUpdatedState(isDeleting)
@@ -88,7 +93,14 @@ fun DeleteConfirmSheet(
         },
     )
     var confirmingBothStep by remember(plan) { mutableStateOf(false) }
-    var confirmingUnbackedLocalStep by remember(plan) { mutableStateOf(false) }
+    val supportsTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    val localRoute = localDeleteRoute(
+        engineMode == CloudEngineMode.XIAOMI_GALLERY, plan.bothCount > 0, plan.hasUnbackedLocalItems,
+        supportsTrash, directEnabled, supportsTrash && Environment.isExternalStorageManager(),
+    )
+    val direct = localRoute == LocalDeleteRoute.DIRECT
+    val confirmLocal = plan.hasUnbackedLocalItems || direct
+    var confirmingLocalStep by remember(plan, localRoute, engineMode) { mutableStateOf(false) }
     var confirmingCloudOnlyStep by remember(plan) { mutableStateOf(false) }
     var showAllThreeWayOptions by remember(plan, focusedReleaseOnly) { mutableStateOf(!focusedReleaseOnly) }
     var cancelRequested by remember(plan, isDeleting) { mutableStateOf(false) }
@@ -354,32 +366,36 @@ fun DeleteConfirmSheet(
                     icon = Icons.Rounded.CleaningServices,
                     accentColor = semantics.both,
                     containerColor = semantics.bothContainer.copy(alpha = 0.55f),
-                    title = if (isGalleryMode && !plan.hasUnbackedLocalItems) {
-                        "仅删本地原件 · 小米原生云释放"
-                    } else {
-                        "仅删除手机本地（保留${cloudServiceName}）"
+                    title = when {
+                        direct -> "仅删本地原件 · 不进系统回收站"
+                        localRoute == LocalDeleteRoute.BLOCKED -> "暂不能释放本地原件"
+                        else -> "将本地文件移入系统回收站"
                     },
-                    highlight = "预计释放手机空间 ${formatBytes(plan.releasableLocalBytes)}",
-                    description = if (isGalleryMode) {
-                        "无需关闭小米云同步！先 4 路并发核验小米云端原件完整与可下载大小，再通过 Rust 隐藏归零方式释放本地原图/视频（不进系统回收站），系统相册自动切换为官方 ☁️ 缩略图并在「更多 → 下载原文件」支持无损还原。"
-                    } else {
-                        "释放本地空间，小米云盘完整保留。删除前会复核云盘文件完整且移入系统 30 天回收站。"
+                    highlight = "本地文件共 ${formatBytes(plan.releasableLocalBytes)}",
+                    description = when {
+                        !supportsTrash -> "当前系统不支持回收站确认，已停用本地删除。"
+                        localRoute == LocalDeleteRoute.BLOCKED ->
+                            "为避免系统回收站联动删除云端，已保留原件。需在设置中授予所有文件访问权限并开启直接释放。"
+                        direct && isGalleryMode ->
+                            "逐项核对云端和本地原件。缺少云端指纹时需下载完整内容校验，建议使用 Wi-Fi。系统相册回显取决于系统版本和同步状态。"
+                        direct -> "逐项核对原件后直接删除本地副本，云盘副本保留。"
+                        else -> "系统将请求移入回收站。已备份项会先核对云端副本。"
                     },
-                    enabled = !isDeleting,
+                    enabled = !isDeleting && localRoute != LocalDeleteRoute.BLOCKED,
                     onClick = {
                         confirmingBothStep = false
                         confirmingCloudOnlyStep = false
-                        if (plan.hasUnbackedLocalItems) {
-                            confirmingUnbackedLocalStep = !confirmingUnbackedLocalStep
+                        if (confirmLocal) {
+                            confirmingLocalStep = !confirmingLocalStep
                         } else {
-                            onConfirmDelete(DeleteMode.LOCAL_ONLY, false)
+                            onConfirmDelete(DeleteMode.LOCAL_ONLY, direct)
                         }
                     },
                     extraContent = {
-                        if (!showAllThreeWayOptions && !plan.hasUnbackedLocalItems) {
+                        if (!showAllThreeWayOptions && !confirmLocal && localRoute == LocalDeleteRoute.TRASH) {
                             Spacer(modifier = Modifier.height(10.dp))
                             Button(
-                                onClick = { onConfirmDelete(DeleteMode.LOCAL_ONLY, false) },
+                                onClick = { onConfirmDelete(DeleteMode.LOCAL_ONLY, direct) },
                                 enabled = !isDeleting,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = semantics.both,
@@ -394,7 +410,7 @@ fun DeleteConfirmSheet(
                                 )
                             }
                         }
-                        if (plan.hasUnbackedLocalItems) {
+                        if (confirmLocal && localRoute != LocalDeleteRoute.BLOCKED) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -415,14 +431,17 @@ fun DeleteConfirmSheet(
                                         modifier = Modifier.size(16.dp).padding(top = 1.dp),
                                     )
                                     Text(
-                                        text = "注意：所选内容含 ${plan.localOnlyCount} 项「仅本地」文件尚未备份至$cloudServiceName！请确认是否仍将其移入手机系统回收站。",
+                                        text = buildString {
+                                            if (direct) append("${plan.bothCount} 项已同步文件将直接释放，无法从手机回收站恢复。")
+                                            if (plan.hasUnbackedLocalItems) append("另有 ${plan.localOnlyCount} 项未备份，需单独确认移入系统回收站。")
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = semantics.onLocalOnlyContainer,
                                     )
                                 }
                             }
 
-                            AnimatedVisibility(visible = confirmingUnbackedLocalStep) {
+                            AnimatedVisibility(visible = confirmingLocalStep) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -431,14 +450,14 @@ fun DeleteConfirmSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     TextButton(
-                                        onClick = { confirmingUnbackedLocalStep = false },
+                                        onClick = { confirmingLocalStep = false },
                                         enabled = !isDeleting,
                                     ) {
                                         Text("先不删")
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Button(
-                                        onClick = { onConfirmDelete(DeleteMode.LOCAL_ONLY, false) },
+                                        onClick = { onConfirmDelete(DeleteMode.LOCAL_ONLY, direct) },
                                         enabled = !isDeleting,
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = semantics.localOnly,
@@ -446,7 +465,7 @@ fun DeleteConfirmSheet(
                                         ),
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
-                                        Text("确认仅删除本地")
+                                        Text(if (direct) "确认直接释放" else "确认移入回收站")
                                     }
                                 }
                             }
@@ -479,18 +498,18 @@ fun DeleteConfirmSheet(
                         isUnbackedCloudRisk && plan.bothCount == 0 ->
                             "高危操作：所选 ${plan.cloudOnlyCount} 项仅存在于$cloudServiceName，本机并无原件副本！继续将从云端移除唯一原片。"
                         isUnbackedCloudRisk && isGalleryMode ->
-                            "含 ${plan.cloudOnlyCount} 项仅云端原件（本机无原图）！其余 ${plan.bothCount} 项本地原图会先安全保存至 /Pictures/云翼本地保留/ 并加入排重列表。"
+                            "含 ${plan.cloudOnlyCount} 项仅云端原件（本机无原图）！其余 ${plan.bothCount} 项本地原图会先保存至 Pictures 或 Movies 下的「云翼本地保留」。其他应用仍可能同步该目录。"
                         isUnbackedCloudRisk ->
                             "含 ${plan.cloudOnlyCount} 项仅云盘原件（本机无副本）！其余 ${plan.bothCount} 项本地保留并加入防自动上传列表。"
                         isGalleryMode ->
-                            "将删除小米云相册中的云端副本；为防止系统相册联动删除本地照片，处于同步相册中的本地原图会自动安全备份至 /Pictures/云翼本地保留/ 并加入排重列表。"
+                            "将先把同步目录中的本地原件保存至 Pictures 或 Movies 下的「云翼本地保留」，再删除云相册副本。其他应用仍可能同步该目录。"
                         else ->
                             "仅移入小米云盘回收站，本地完整保留 · 自动加入「防自动上传列表」，不会被后台重复传回云盘。"
                     },
                     enabled = !isDeleting,
                     onClick = {
                         confirmingBothStep = false
-                        confirmingUnbackedLocalStep = false
+                        confirmingLocalStep = false
                         if (isUnbackedCloudRisk) {
                             confirmingCloudOnlyStep = !confirmingCloudOnlyStep
                         } else {
@@ -561,7 +580,7 @@ fun DeleteConfirmSheet(
             }
 
             // Option 3: Delete Both Local and Cloud (with mandatory 2-step confirmation)
-            if (showAllThreeWayOptions && plan.canDeleteBoth) {
+            if (showAllThreeWayOptions && supportsTrash && plan.canDeleteBoth) {
                 DeleteOptionCard(
                     icon = Icons.Rounded.DeleteForever,
                     accentColor = semantics.danger,
@@ -575,7 +594,7 @@ fun DeleteConfirmSheet(
                     },
                     enabled = !isDeleting,
                     onClick = {
-                        confirmingUnbackedLocalStep = false
+                        confirmingLocalStep = false
                         confirmingCloudOnlyStep = false
                         confirmingBothStep = !confirmingBothStep
                     },
@@ -636,7 +655,7 @@ fun DeleteConfirmSheet(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "展开完整「三选一删除」选项（仅删云端 / 双向删除）",
+                        text = "查看其他删除选项",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

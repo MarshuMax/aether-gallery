@@ -20,6 +20,9 @@ import okhttp3.Request
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Implements Xiaomi Cloud Drive downloads per live-verified API spec §4:
@@ -125,6 +128,43 @@ class MiKssDownloader(
             postFormMeta = meta,
             expireAtMs = expireAtMs,
         )
+    }
+
+    /** Hash the complete CDN response without writing a second original to local storage. */
+    suspend fun verifyOriginal(
+        spec: CloudDownloadSpec,
+        expectedBytes: Long,
+        expectedSha1: String,
+        cancelled: () -> Boolean = { false },
+    ): Boolean {
+        if (expectedBytes <= 0L || !Regex("[a-fA-F0-9]{40}").matches(expectedSha1) || cancelled()) {
+            return false
+        }
+        val jobContext = currentCoroutineContext()
+        val request = buildStorageDownloadRequest(spec, rangeHeader = null)
+        return httpClient.newCall(request).executeCancellable { response ->
+            if (response.code != 200 || response.header("Content-Range") != null) {
+                return@executeCancellable false
+            }
+            val body = response.body ?: return@executeCancellable false
+            val length = body.contentLength()
+            if (length >= 0L && length != expectedBytes) return@executeCancellable false
+            val digest = MessageDigest.getInstance("SHA-1")
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+            var total = 0L
+            val input = body.byteStream()
+            while (true) {
+                jobContext.ensureActive()
+                if (cancelled()) return@executeCancellable false
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > expectedBytes) return@executeCancellable false
+                digest.update(buffer, 0, count)
+            }
+            total == expectedBytes && !cancelled() &&
+                digest.digest().joinToString("") { "%02x".format(it) }.equals(expectedSha1, ignoreCase = true)
+        }
     }
 
     /**

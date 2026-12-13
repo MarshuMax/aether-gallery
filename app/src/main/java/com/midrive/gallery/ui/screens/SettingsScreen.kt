@@ -571,7 +571,7 @@ fun SettingsScreen(
                                     )
                                 }
                                 Text(
-                                    text = "未授权时使用 Android 标准系统 30 天回收站确认弹窗；授权后可开启免弹窗一键释放本地空间。",
+                                    text = "小米云相册直接释放需授权并开启下方开关。小米云盘可使用系统回收站。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -608,9 +608,9 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Shield,
-                        title = "免弹窗一键删除本地",
+                        title = "允许直接释放本地原件",
                         subtitle = if (hasAllFilesAccess) {
-                            "释放本地空间时直接通过 Rust 原生隐藏归零或清理本地副本，跳过系统逐次确认弹窗"
+                            "确认后直接释放已同步原件，不进系统回收站。关闭后云相册将停止释放，云盘改用回收站。"
                         } else {
                             "需先在上方授予「所有文件访问权限」后生效"
                         },
@@ -693,8 +693,8 @@ fun SettingsScreen(
                         Text(
                             text = if (settings.cloudEngineMode == CloudEngineMode.XIAOMI_GALLERY) {
                                 "1. 小米云相册模式直连 i.mi.com 云相册：浏览云端照片仅加载轻量缩略图，点「下载原图」才拉取原件。\n" +
-                                    "2. 无需关闭系统小米相册云同步！执行「仅删本地」前会 4 路并发核验云端原件完整与可下载大小，再通过 Rust 隐藏归零释放本地空间（不进系统回收站），系统相册自动切换为官方 ☁️ 缩略图并在「更多 → 下载原文件」支持无损还原。\n" +
-                                    "3. 执行「仅删云端」时，处于同步相册中的本地原图会自动安全保留至 /Pictures/云翼本地保留/ 并加入排重列表。"
+                                    "2. 直接释放不进系统回收站。缺少云端指纹时将下载完整内容校验，建议连接 Wi-Fi。系统相册回显取决于设备和同步状态。\n" +
+                                    "3. 执行「仅删云端」时，本地保留副本位于 Pictures 或 Movies 下的「云翼本地保留」。其他应用仍可能同步该目录。"
                             } else {
                                 "1. 本应用将您的照片独立备份至小米云盘「/${settings.backupRootFolderName}」目录，与原生云相册完全隔离，共用同一个小米云存储空间。\n" +
                                     "2. 如仅使用云盘模式备份，建议关闭系统相册自动同步以避免同一张照片在云相册与云盘各存一份。\n" +

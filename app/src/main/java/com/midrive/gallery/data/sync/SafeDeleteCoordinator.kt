@@ -11,6 +11,11 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.midrive.core.micloud.CloudStorageProvider
+import com.midrive.core.micloud.drive.MiKssDownloader
+import com.midrive.gallery.domain.LocalDeleteRoute
+import com.midrive.gallery.domain.localDeleteRoute
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import com.midrive.core.micloud.model.CloudDeleteTarget
 import com.midrive.core.micloud.model.CloudEngineMode
 import com.midrive.core.micloud.model.CloudRecordType
@@ -95,16 +100,17 @@ object DeletePlanBuilder {
 }
 
 /**
- * Coordinates safe 3-way deletion (`LOCAL_ONLY`, `CLOUD_ONLY`, `BOTH`) — v2.1.0 hardened:
- * - Concurrent (4-way) cloud existence + real remote `Content-Length` verification before local release.
+ * Coordinates local, cloud and combined deletion.
+ * - Verify current cloud bytes or a trusted live fingerprint before each direct release.
  * - Mandatory on-disk TOCTOU stat/SHA-1 verification before zero-trash POSIX release.
  * - Chunked DB checkpoints + single batched `MediaScannerConnection.scanFile` + zero per-file `read_dir`.
  * - Live [deleteProgress] StateFlow and cooperative [cancelActiveDelete] mid-batch cancellation.
  * - Preserved-folder protection (never destroys `云翼本地保留` or unrelated duplicate copies).
  * - Streaming SHA-1 verification during `CLOUD_ONLY` local safety copy (blocks silent GPS redaction).
- * - Engine-scoped, self-healing Outbox (`pending_operations`) with stale `IN_PROGRESS` recovery & payload shrinking.
+ * - Session- and engine-scoped Outbox (`pending_operations`) with stale `IN_PROGRESS` recovery & payload shrinking.
  */
 class SafeDeleteCoordinator(
+    private val verifier: MiKssDownloader,
     private val context: Context,
     private val db: AppDatabase,
     private val cloudProvider: CloudStorageProvider,
@@ -130,17 +136,10 @@ class SafeDeleteCoordinator(
         cancelRequested.set(true)
     }
 
-    private data class SlimTargetInfo(
-        val originalSha1: String,
-        val cloudThumbUrl: String?,
-        val unifiedId: String,
-    )
-
     private data class PendingDeleteBatch(
         val mode: DeleteMode,
         val engineMode: CloudEngineMode,
-        val isSlimWriteBatch: Boolean = false,
-        val slimInfoByLocalId: Map<Long, SlimTargetInfo> = emptyMap(),
+        val owner: String?,
         val currentLocalChunk: List<LocalMediaEntity>,
         val remainingLocalChunks: List<List<LocalMediaEntity>>,
         val cloudEntitiesAfterLocalApproval: List<CloudMediaEntity>,
@@ -166,6 +165,7 @@ class SafeDeleteCoordinator(
     private data class PendingCloudDeletePayload(
         val targets: List<PendingCloudTarget>,
         val engineMode: String? = null,
+        val owner: String? = null,
         val preservedCopyByCloudId: Map<String, PreservedCopyRef> = emptyMap(),
     )
 
@@ -174,6 +174,11 @@ class SafeDeleteCoordinator(
         val id: String,
         val wireType: String,
     )
+
+    private fun currentOwner(): String? {
+        val userId = cloudProvider.currentSession()?.userId?.takeIf { it.isNotBlank() } ?: return null
+        return settingsStore.sessionScope(userId)
+    }
 
     fun buildDeletePlan(items: List<UnifiedMediaItem>): DeletePlan =
         DeletePlanBuilder.buildDeletePlan(items)
@@ -201,19 +206,27 @@ class SafeDeleteCoordinator(
     suspend fun executeDelete(
         items: List<UnifiedMediaItem>,
         mode: DeleteMode,
-        skipCloudVerification: Boolean = false,
+        directReleaseConfirmed: Boolean = false,
     ): DeleteExecutionResult = withContext(Dispatchers.IO) {
         val uniqueItems = items.distinctBy { it.unifiedId }
         if (uniqueItems.isEmpty()) {
             return@withContext DeleteExecutionResult.Completed(mode, 0, 0)
         }
 
+        val initialOwner = currentOwner()
+        val initialEngine = cloudProvider.engineMode
         coordinatorMutex.withLock {
+            if (initialOwner != currentOwner() || initialEngine != cloudProvider.engineMode) {
+                return@withLock DeleteExecutionResult.Blocked("账号或云端引擎已切换，请重新选择")
+            }
+            if (mode != DeleteMode.CLOUD_ONLY && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                return@withLock DeleteExecutionResult.Blocked("当前系统不支持回收站确认，已停用本地删除")
+            }
             cancelRequested.set(false)
             activeDeleteFlag.set(true)
             try {
                 when (mode) {
-                    DeleteMode.LOCAL_ONLY -> executeLocalOnlyDelete(uniqueItems, skipCloudVerification)
+                    DeleteMode.LOCAL_ONLY -> executeLocalOnlyDelete(uniqueItems, directReleaseConfirmed)
                     DeleteMode.CLOUD_ONLY -> executeCloudOnlyDelete(uniqueItems)
                     DeleteMode.BOTH -> executeBothDelete(uniqueItems)
                 }
@@ -240,10 +253,10 @@ class SafeDeleteCoordinator(
                 return@withLock DeleteExecutionResult.Blocked("待确认的本地操作批次已失效，状态已自动恢复，请重新确认")
             }
 
-            if (batch.engineMode != cloudProvider.engineMode) {
+            if (batch.engineMode != cloudProvider.engineMode || batch.owner != currentOwner()) {
                 resetSyncStatuses(batch.affectedUnifiedIds)
                 reconciler.reconcile()
-                return@withLock DeleteExecutionResult.Blocked("云端引擎已切换，已安全中止旧批次的后续云端删除")
+                return@withLock DeleteExecutionResult.Blocked("账号或云端引擎已切换，已中止旧批次")
             }
 
             cancelRequested.set(false)
@@ -264,91 +277,7 @@ class SafeDeleteCoordinator(
                         )
                 }
                 return@withLock DeleteExecutionResult.Blocked(
-                    if (batch.isSlimWriteBatch) "已取消本地瘦身授权，文件未被修改" else "已取消本地删除，文件未被修改",
-                )
-            }
-
-            if (batch.isSlimWriteBatch) {
-                var savedBytes = batch.accumulatedFreedBytes
-                val totalChunk = batch.currentLocalChunk.size
-                var cancelledRemaining = 0
-                for ((idx, entity) in batch.currentLocalChunk.withIndex()) {
-                    if (cancelRequested.get()) {
-                        cancelledRemaining = (totalChunk - idx) +
-                            batch.remainingLocalChunks.sumOf { it.size }
-                        break
-                    }
-                    _deleteProgress.value = DeleteProgressSnapshot(
-                        phase = DeleteProgressPhase.RELEASING_LOCAL,
-                        completed = idx,
-                        total = totalChunk,
-                        freedBytes = savedBytes,
-                        currentFileName = entity.displayName,
-                    )
-                    val info = batch.slimInfoByLocalId[entity.mediaStoreId] ?: continue
-                    val thumbBytes = fetchCloudThumbBestEffort(info.cloudThumbUrl)
-                    when (
-                        val outcome = LocalSlimmer.slimJpegInPlace(
-                            context = context,
-                            localEntity = entity,
-                            originalSha1 = info.originalSha1,
-                            preFetchedThumbBytes = thumbBytes,
-                        )
-                    ) {
-                        is LocalSlimmer.SlimOutcome.Success -> {
-                            db.localMediaDao().markSlimmed(
-                                mediaStoreId = entity.mediaStoreId,
-                                sizeBytes = outcome.newSizeBytes,
-                                dateModifiedSec = outcome.preservedMtimeSec,
-                                originalSha1 = info.originalSha1,
-                            )
-                            savedBytes += outcome.savedBytes
-                            batch.countedUnifiedIds.add(info.unifiedId)
-                        }
-                        is LocalSlimmer.SlimOutcome.NeedsWritePermission -> {
-                            batch.failedReasons.add("${entity.displayName}: 写入权限未生效，无法原地瘦身")
-                        }
-                        is LocalSlimmer.SlimOutcome.Skipped -> {
-                            batch.failedReasons.add("${entity.displayName}: ${outcome.reason}")
-                        }
-                        is LocalSlimmer.SlimOutcome.Failed -> {
-                            batch.failedReasons.add("${entity.displayName}: ${outcome.reason}")
-                        }
-                    }
-                }
-
-                if (!cancelRequested.get() && batch.remainingLocalChunks.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val nextChunk = batch.remainingLocalChunks.first()
-                    val rest = batch.remainingLocalChunks.drop(1)
-                    val nextUris = nextChunk.map { Uri.parse(it.contentUri) }
-                    val nextPendingIntent = MediaStore.createWriteRequest(contentResolver, nextUris)
-                    val nextBatchId = UUID.randomUUID().toString()
-                    pendingBatches[nextBatchId] = batch.copy(
-                        currentLocalChunk = nextChunk,
-                        remainingLocalChunks = rest,
-                        alreadySucceededUnifiedCount = batch.countedUnifiedIds.size,
-                        accumulatedFreedBytes = savedBytes,
-                    )
-                    return@withLock DeleteExecutionResult.NeedsLocalPermission(
-                        pendingBatchId = nextBatchId,
-                        intentSender = nextPendingIntent.intentSender,
-                        count = nextUris.size,
-                    )
-                }
-
-                resetSyncStatuses(batch.affectedUnifiedIds)
-                reconciler.reconcile()
-                if (batch.countedUnifiedIds.isEmpty() && batch.failedReasons.isNotEmpty()) {
-                    return@withLock DeleteExecutionResult.Blocked(batch.failedReasons.first())
-                }
-                return@withLock DeleteExecutionResult.Completed(
-                    mode = batch.mode,
-                    succeededCount = batch.countedUnifiedIds.size,
-                    skippedCount = batch.skippedCount,
-                    failedReasons = batch.failedReasons,
-                    usedNativeCloudRelease = true,
-                    freedBytes = savedBytes,
-                    cancelledRemainingCount = cancelledRemaining,
+                    "已取消本地删除，文件未被修改",
                 )
             }
 
@@ -453,10 +382,12 @@ class SafeDeleteCoordinator(
                     opDao.deleteById(op.opId)
                     continue
                 }
-                // Never replay Drive IDs against Gallery endpoint or vice versa!
-                if (payload.engineMode != null && payload.engineMode != activeEngine) {
+                // Legacy tasks and tasks from a previous account must never be replayed.
+                if (payload.owner == null || payload.owner != currentOwner() || payload.engineMode == null) {
+                    opDao.deleteById(op.opId)
                     continue
                 }
+                if (payload.engineMode != activeEngine) continue
 
                 // P0-6: Re-verify preserved local copies before replaying any Gallery CLOUD_ONLY delete!
                 val verifiedTargets = if (activeEngine == CloudEngineMode.XIAOMI_GALLERY.name &&
@@ -482,6 +413,9 @@ class SafeDeleteCoordinator(
                 val targets = verifiedTargets.map {
                     CloudDeleteTarget(id = it.id, type = CloudRecordType.fromWire(it.wireType))
                 }
+                if (outboxAbortFlag.get() || payload.owner != currentOwner() ||
+                    payload.engineMode != cloudProvider.engineMode.name
+                ) break
                 val result = runCatching { cloudProvider.moveToTrash(targets) }.getOrNull()
                 if (result == null) {
                     opDao.updateState(
@@ -525,7 +459,7 @@ class SafeDeleteCoordinator(
 
     private suspend fun executeLocalOnlyDelete(
         items: List<UnifiedMediaItem>,
-        skipCloudVerification: Boolean,
+        directReleaseConfirmed: Boolean,
     ): DeleteExecutionResult {
         val applicable = items.filter {
             it.displayState == DisplayState.LOCAL_ONLY || it.displayState == DisplayState.BOTH
@@ -538,12 +472,26 @@ class SafeDeleteCoordinator(
         val bothCandidates = applicable.filter { it.displayState == DisplayState.BOTH }
         val localOnlyCandidates = applicable.filter { it.displayState == DisplayState.LOCAL_ONLY }
 
+        val gallery = cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY
+        val route = localDeleteRoute(
+            gallery, bothCandidates.isNotEmpty(), localOnlyCandidates.isNotEmpty(),
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+            settingsStore.current().useDirectDeleteIfGranted,
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager(),
+        )
+        if (route == LocalDeleteRoute.BLOCKED) {
+            return DeleteExecutionResult.Blocked("无法安全释放。云相册需 Android 11 以上、所有文件访问权限及直接释放开关")
+        }
+        if ((route == LocalDeleteRoute.DIRECT) != directReleaseConfirmed) {
+            return DeleteExecutionResult.Blocked("释放方式已变化，请重新确认")
+        }
         val verifiedBothItems = mutableListOf<UnifiedMediaItem>()
         val failedReasons = mutableListOf<String>()
         var ghostCloudCleaned = false
 
-        // Concurrent 4-way cloud verification for BOTH items (cuts 37-item latency by 4x + live progress!).
-        if (bothCandidates.isNotEmpty() && !skipCloudVerification) {
+        // Direct release verifies each item just before use, avoiding stale batch-wide results.
+        // Reversible system trash requests can verify the selection concurrently.
+        if (bothCandidates.isNotEmpty() && route == LocalDeleteRoute.TRASH) {
             val totalToVerify = bothCandidates.size
             val doneCount = AtomicInteger(0)
             _deleteProgress.value = DeleteProgressSnapshot(
@@ -605,7 +553,7 @@ class SafeDeleteCoordinator(
         val affectedUnifiedIds = verifiedItems.map { it.unifiedId }
         updateSyncStatusChunked(affectedUnifiedIds, SyncStatus.DELETING_LOCAL)
 
-        if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY && verifiedBothItems.isNotEmpty()) {
+        if (gallery && verifiedBothItems.isNotEmpty()) {
             return executeGalleryNativeReleaseOrSlim(
                 bothItems = verifiedBothItems,
                 extraLocalOnlyItems = localOnlyCandidates,
@@ -632,8 +580,7 @@ class SafeDeleteCoordinator(
 
         // P1-2: Only allow direct unlink (bypassing 30-day Trash) for verified BOTH release in Drive mode!
         // Any batch containing unbacked LOCAL_ONLY items MUST use Android's 30-day Trash dialog.
-        val allowDirectRelease = cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE &&
-            localOnlyCandidates.isEmpty()
+        val allowDirectRelease = route == LocalDeleteRoute.DIRECT
 
         return dispatchLocalDeletion(
             mode = DeleteMode.LOCAL_ONLY,
@@ -645,7 +592,6 @@ class SafeDeleteCoordinator(
             failedReasons = failedReasons,
             affectedUnifiedIds = affectedUnifiedIds,
             allowDirectDelete = allowDirectRelease,
-            verifyBothBeforeDirectDelete = allowDirectRelease,
             bothItemsByUnifiedId = verifiedBothItems.associateBy { it.unifiedId },
         )
     }
@@ -660,9 +606,11 @@ class SafeDeleteCoordinator(
         val succeededUnifiedIds = mutableSetOf<String>()
         val pendingReleasedLocalIds = mutableListOf<Long>()
         val pendingReleasedPaths = mutableListOf<String>()
-        val needsWriteEntities = mutableListOf<LocalMediaEntity>()
-        val slimInfoByLocalId = LinkedHashMap<Long, SlimTargetInfo>()
-        val localUnifiedIdsByMediaId = LinkedHashMap<Long, String>()
+        val owner = currentOwner()
+        val jobContext = currentCoroutineContext()
+        fun mayCommit() = owner != null && owner == currentOwner() &&
+            cloudProvider.engineMode == CloudEngineMode.XIAOMI_GALLERY &&
+            jobContext.isActive && !cancelRequested.get() && shouldUseDirectLocalDelete()
 
         var totalFreedBytes = 0L
         var processedCount = 0
@@ -686,14 +634,6 @@ class SafeDeleteCoordinator(
                 break
             }
 
-            _deleteProgress.value = DeleteProgressSnapshot(
-                phase = DeleteProgressPhase.RELEASING_LOCAL,
-                completed = processedCount,
-                total = totalBoth,
-                freedBytes = totalFreedBytes,
-                currentFileName = item.displayName,
-            )
-
             val localCopies = resolveLocalCopiesForGalleryRelease(item)
             if (localCopies.isEmpty()) {
                 failedReasons.add("${item.displayName}: 未找到可安全释放的本地原文件（已保护「本地保留」目录）")
@@ -701,10 +641,26 @@ class SafeDeleteCoordinator(
                 continue
             }
 
+            _deleteProgress.value = DeleteProgressSnapshot(
+                phase = DeleteProgressPhase.VERIFYING_CLOUD,
+                completed = processedCount, total = totalBoth, freedBytes = totalFreedBytes,
+                currentFileName = item.displayName,
+            )
+            val verificationError = verifyCloudCopyBeforeLocalDelete(item).first
+            if (verificationError != null || !mayCommit()) {
+                failedReasons.add("${item.displayName}: ${verificationError ?: "操作已取消或授权已变化"}")
+                processedCount++
+                continue
+            }
+            _deleteProgress.value = _deleteProgress.value?.copy(phase = DeleteProgressPhase.RELEASING_LOCAL)
             var cachedThumbBytes: ByteArray? = null
             var thumbFetched = false
 
             for (localEntity in localCopies) {
+                if (!mayCommit()) {
+                    failedReasons.add("${item.displayName}: 授权已变化或已取消")
+                    break
+                }
                 // 1. Primary path: Xiaomi native hide-rename -> 0-byte truncate -> unlink (with TOCTOU guard).
                 when (
                     val nativeOutcome = LocalSlimmer.releaseLocalForXiaomiNativeCloud(
@@ -712,6 +668,7 @@ class SafeDeleteCoordinator(
                         localEntity = localEntity,
                         expectedCloudSha1 = item.sha1,
                         expectedCloudSizeBytes = item.sizeBytes,
+                        mayCommit = ::mayCommit,
                         notifyMediaScanner = false,
                     )
                 ) {
@@ -733,7 +690,7 @@ class SafeDeleteCoordinator(
                     }
                 }
 
-                // 2. Fallback path (no MANAGE_EXTERNAL_STORAGE): in-place JPEG EXIF slimming.
+                // Only a verified atomic JPEG replacement is allowed as fallback.
                 val origSha1 = item.sha1?.trim()?.lowercase()
                 if (origSha1.isNullOrBlank()) {
                     failedReasons.add("${item.displayName}: 缺少原图 SHA-1，已跳过本地释放")
@@ -760,6 +717,7 @@ class SafeDeleteCoordinator(
                         context = context,
                         localEntity = localEntity,
                         originalSha1 = origSha1,
+                        mayCommit = ::mayCommit,
                         preFetchedThumbBytes = cachedThumbBytes,
                     )
                 ) {
@@ -772,15 +730,6 @@ class SafeDeleteCoordinator(
                         )
                         totalFreedBytes += outcome.savedBytes
                         succeededUnifiedIds.add(item.unifiedId)
-                    }
-                    is LocalSlimmer.SlimOutcome.NeedsWritePermission -> {
-                        needsWriteEntities.add(localEntity)
-                        slimInfoByLocalId[localEntity.mediaStoreId] = SlimTargetInfo(
-                            originalSha1 = origSha1,
-                            cloudThumbUrl = item.cloudThumbUrl,
-                            unifiedId = item.unifiedId,
-                        )
-                        localUnifiedIdsByMediaId[localEntity.mediaStoreId] = item.unifiedId
                     }
                     is LocalSlimmer.SlimOutcome.Skipped -> {
                         failedReasons.add("${item.displayName}: ${outcome.reason}")
@@ -806,46 +755,6 @@ class SafeDeleteCoordinator(
             total = totalBoth,
             freedBytes = totalFreedBytes,
         )
-
-        if (needsWriteEntities.isNotEmpty() && !cancelRequested.get() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val chunks = needsWriteEntities.chunked(MAX_TRASH_REQUEST_BATCH)
-            val firstChunk = chunks.first()
-            val remainingChunks = chunks.drop(1)
-            val firstUris = firstChunk.map { Uri.parse(it.contentUri) }
-
-            val pendingIntent = try {
-                MediaStore.createWriteRequest(contentResolver, firstUris)
-            } catch (e: Exception) {
-                resetSyncStatuses(affectedUnifiedIds)
-                reconciler.reconcile()
-                return DeleteExecutionResult.Blocked("无法请求本地修改权限：${e.message ?: "权限不足"}")
-            }
-
-            val batchId = UUID.randomUUID().toString()
-            pendingBatches[batchId] = PendingDeleteBatch(
-                mode = DeleteMode.LOCAL_ONLY,
-                engineMode = cloudProvider.engineMode,
-                isSlimWriteBatch = true,
-                slimInfoByLocalId = slimInfoByLocalId,
-                currentLocalChunk = firstChunk,
-                remainingLocalChunks = remainingChunks,
-                cloudEntitiesAfterLocalApproval = emptyList(),
-                cloudUnifiedIdsByFileId = emptyMap(),
-                alreadySucceededUnifiedCount = succeededUnifiedIds.size,
-                localUnifiedIdsByMediaId = localUnifiedIdsByMediaId,
-                countedUnifiedIds = succeededUnifiedIds,
-                skippedCount = skippedCount + extraLocalOnlyItems.size,
-                failedReasons = failedReasons,
-                affectedUnifiedIds = affectedUnifiedIds,
-                usedNativeCloudRelease = true,
-                accumulatedFreedBytes = totalFreedBytes,
-            )
-            return DeleteExecutionResult.NeedsLocalPermission(
-                pendingBatchId = batchId,
-                intentSender = pendingIntent.intentSender,
-                count = firstUris.size,
-            )
-        }
 
         // P1-2: Unbacked LOCAL_ONLY items ALWAYS use Android's 30-day Trash dialog (allowDirectDelete = false).
         if (extraLocalOnlyItems.isNotEmpty() && !cancelRequested.get()) {
@@ -1346,14 +1255,18 @@ class SafeDeleteCoordinator(
         usedNativeCloudRelease: Boolean = false,
         preFreedBytes: Long = 0L,
         allowDirectDelete: Boolean = false,
-        verifyBothBeforeDirectDelete: Boolean = false,
         bothItemsByUnifiedId: Map<String, UnifiedMediaItem> = emptyMap(),
     ): DeleteExecutionResult {
         val useDirectDelete = allowDirectDelete && shouldUseDirectLocalDelete()
 
-        if (useDirectDelete || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || (allowDirectDelete && !useDirectDelete)) {
+            resetSyncStatuses(affectedUnifiedIds)
+            reconciler.reconcile()
+            return DeleteExecutionResult.Blocked("系统回收站不可用或授权已变化，已停止删除")
+        }
+        if (useDirectDelete) {
+            val owner = currentOwner()
             val deletedLocalIds = mutableListOf<Long>()
-            val succeededLocalUnifiedIds = mutableSetOf<String>()
             val succeededUnifiedIds = preSucceededUnifiedIds.toMutableSet()
             var freedBytes = preFreedBytes
             var cancelledRemaining = 0
@@ -1370,20 +1283,22 @@ class SafeDeleteCoordinator(
                     freedBytes = freedBytes,
                     currentFileName = entity.displayName,
                 )
-                // R2-P0-2 (NEW-1): ALWAYS run local TOCTOU verification for every BOTH item before
-                // deleting locally (covers direct delete, API 29, AND mixed LOCAL_ONLY + BOTH batches).
                 val linkedItem = unifiedIdByLocalId[entity.mediaStoreId]?.let { bothItemsByUnifiedId[it] }
-                if (linkedItem != null || verifyBothBeforeDirectDelete) {
-                    val driftError = LocalSlimmer.verifyLocalUriUnchanged(
-                        context = context,
-                        localEntity = entity,
-                        expectedCloudSha1 = linkedItem?.sha1,
-                        expectedCloudSizeBytes = linkedItem?.sizeBytes ?: 0L,
-                    )
-                    if (driftError != null) {
-                        failedReasons.add("${entity.displayName}: $driftError")
-                        continue
-                    }
+                if (linkedItem == null || owner == null) {
+                    failedReasons.add("${entity.displayName}: 无法确认云端对应项，已保留原件")
+                    continue
+                }
+                val error = verifyCloudCopyBeforeLocalDelete(linkedItem).first
+                    ?: LocalSlimmer.verifyLocalUriUnchanged(context, entity, linkedItem.sha1, linkedItem.sizeBytes)
+                if (error != null) {
+                    failedReasons.add("${entity.displayName}: $error")
+                    continue
+                }
+                if (cancelRequested.get() || !currentCoroutineContext().isActive || !shouldUseDirectLocalDelete() ||
+                    currentOwner() != owner || cloudProvider.engineMode != CloudEngineMode.XIAOMI_DRIVE
+                ) {
+                    cancelledRemaining = localEntities.size - idx
+                    break
                 }
                 val uri = Uri.parse(entity.contentUri)
                 val deleted = runCatching {
@@ -1396,8 +1311,7 @@ class SafeDeleteCoordinator(
                     deletedLocalIds.add(entity.mediaStoreId)
                     freedBytes += entity.sizeBytes.coerceAtLeast(0L)
                     unifiedIdByLocalId[entity.mediaStoreId]?.let { uid ->
-                        succeededLocalUnifiedIds.add(uid)
-                        succeededUnifiedIds.add(uid)
+                            succeededUnifiedIds.add(uid)
                     }
                 } else if (failedReasons.none { it.startsWith("${entity.displayName}:") }) {
                     failedReasons.add("${entity.displayName}: 本地文件删除未生效")
@@ -1406,32 +1320,6 @@ class SafeDeleteCoordinator(
 
             if (deletedLocalIds.isNotEmpty()) {
                 deleteLocalRowsChunked(deletedLocalIds)
-            }
-
-            // Only delete cloud copies for items whose local copy actually deleted (or pure CLOUD_ONLY)!
-            if (mode == DeleteMode.BOTH && cloudEntitiesAfterLocalApproval.isNotEmpty()) {
-                val localUnifiedIdSet = unifiedIdByLocalId.values.toSet()
-                val eligibleCloudEntities = cloudEntitiesAfterLocalApproval.filter { ce ->
-                    val uid = cloudUnifiedIdsByFileId[ce.cloudFileId]
-                    uid == null || uid !in localUnifiedIdSet || uid in succeededLocalUnifiedIds
-                }
-                if (eligibleCloudEntities.isEmpty()) {
-                    resetSyncStatuses(affectedUnifiedIds)
-                    reconciler.reconcile()
-                    return DeleteExecutionResult.Blocked(
-                        failedReasons.firstOrNull() ?: "本地删除失败，已中止云端删除",
-                    )
-                }
-                val cloudResult = executeCloudTrashWithOutbox(
-                    primaryUnifiedId = affectedUnifiedIds.first(),
-                    cloudEntities = eligibleCloudEntities,
-                    keepOutboxOnZeroSuccess = true,
-                )
-                for (cloudId in cloudResult.succeededCloudIds) {
-                    cloudUnifiedIdsByFileId[cloudId]?.let { succeededUnifiedIds.add(it) }
-                }
-                failedReasons.addAll(cloudResult.errorMessages)
-                cancelledRemaining += cloudResult.cancelledCount
             }
 
             resetSyncStatuses(affectedUnifiedIds)
@@ -1446,6 +1334,7 @@ class SafeDeleteCoordinator(
                 failedReasons = failedReasons,
                 usedNativeCloudRelease = usedNativeCloudRelease,
                 freedBytes = freedBytes,
+                directlyDeleted = true,
                 cancelledRemainingCount = cancelledRemaining,
             )
         }
@@ -1510,6 +1399,7 @@ class SafeDeleteCoordinator(
 
         val batchId = UUID.randomUUID().toString()
         pendingBatches[batchId] = PendingDeleteBatch(
+            owner = currentOwner(),
             mode = mode,
             engineMode = cloudProvider.engineMode,
             currentLocalChunk = firstChunk,
@@ -1557,7 +1447,8 @@ class SafeDeleteCoordinator(
                 db.cloudMediaDao().markTrashedByIds(listOf(cloudId))
                 return "云端副本已在小米云回收站中，已禁止释放本地原件" to true
             }
-            return "云端接口校验异常(${e.message ?: "网络错误"})" to false
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            return "云端接口校验失败，请检查网络和登录状态" to false
         }
         if (detail == null) {
             // Prune ghost cloud row immediately so it stops appearing as BOTH!
@@ -1567,7 +1458,7 @@ class SafeDeleteCoordinator(
 
         val remoteItem = detail.first
         val downloadSpec = detail.second
-        if (downloadSpec.url.isBlank()) {
+        if (remoteItem.id != cloudId || downloadSpec.url.isBlank()) {
             return "云端文件下载地址无效" to false
         }
         // Fail closed: remote size MUST be positively verified (> 0) and exact-match local sizeBytes!
@@ -1577,7 +1468,8 @@ class SafeDeleteCoordinator(
         if (remoteItem.sizeBytes != item.sizeBytes) {
             return "云端原件体积校验不一致(云端=${remoteItem.sizeBytes}, 本地=${item.sizeBytes})" to false
         }
-        val remoteSha1 = remoteItem.sha1?.trim()?.lowercase()?.takeIf { it.length == 40 }
+        val remoteSha1 = remoteItem.sha1?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (!Regex("[a-f0-9]{40}").matches(localSha1)) return "原件指纹格式异常" to false
         if (cloudProvider.engineMode == CloudEngineMode.XIAOMI_DRIVE) {
             // Drive API always returns sha1 on /files/{id}; fail closed if absent or mismatched!
             if (remoteSha1 == null || remoteSha1 != localSha1) {
@@ -1598,6 +1490,16 @@ class SafeDeleteCoordinator(
         val cloudRowSha1 = cloudRow.sha1?.trim()?.lowercase()?.takeIf { it.length == 40 }
         if (cloudRowSha1 == null || localSha1 != cloudRowSha1) {
             return "云端索引 SHA-1 与本地不一致，已拦截释放" to false
+        }
+        if (remoteSha1 == null) {
+            val verified = try {
+                verifier.verifyOriginal(downloadSpec, item.sizeBytes, localSha1) { cancelRequested.get() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!verified) return "未能完整下载并核对云端原件，已保留本地文件" to false
         }
         return null to false
     }
@@ -1624,7 +1526,9 @@ class SafeDeleteCoordinator(
         }
 
         val engineName = cloudProvider.engineMode.name
+        val owner = currentOwner() ?: return CloudTrashOutcome(emptyList(), listOf("登录已失效，请重新确认"))
         val payload = PendingCloudDeletePayload(
+            owner = owner,
             targets = targets.map { PendingCloudTarget(id = it.id, wireType = it.type.wireValue) },
             engineMode = engineName,
             preservedCopyByCloudId = preservedCopyByCloudId,
@@ -1653,7 +1557,7 @@ class SafeDeleteCoordinator(
 
         try {
             for ((chunkIdx, chunk) in chunks.withIndex()) {
-                if (cancelRequested.get()) {
+                if (cancelRequested.get() || currentOwner() != owner || cloudProvider.engineMode.name != engineName) {
                     cancelledCount = targets.size - processedCount
                     break
                 }

@@ -89,14 +89,18 @@ class RustCloudStorageProvider(
         val serviceToken: String,
         val iMiBaseUrl: String,
         val listGapMs: Long,
-    )
+    ) {
+        override fun toString(): String = "RustSessionPayload(<redacted>)"
+    }
 
     @Serializable
     private data class RustRefreshedCookies(
         val serviceToken: String? = null,
         val slh: String? = null,
         val ph: String? = null,
-    )
+    ) {
+        override fun toString(): String = "RustRefreshedCookies(<redacted>)"
+    }
 
     @Serializable
     private data class RustEnvelope<T>(
@@ -165,6 +169,8 @@ class RustCloudStorageProvider(
         val postFormMeta: String? = null,
         val expireAtMs: Long? = null,
     ) {
+        override fun toString(): String = "RustDownloadSpecDto(<redacted>)"
+
         fun toModel(): CloudDownloadSpec = CloudDownloadSpec(
             url = url,
             postFormMeta = postFormMeta,

@@ -624,6 +624,7 @@ fun ViewerScreen(
     val plan = activeDeletePlan
     if (plan != null) {
         DeleteConfirmSheet(
+            directEnabled = settings.useDirectDeleteIfGranted,
             plan = plan,
             isDeleting = isActionBusy,
             blockedReason = deleteBlockedMessage,
@@ -632,8 +633,8 @@ fun ViewerScreen(
             focusedReleaseOnly = focusedReleaseMode,
             onCancelDeleting = viewModel::cancelActiveDelete,
             onDismiss = viewModel::dismissDeleteSheet,
-            onConfirmDelete = { mode, skipCloudVerification ->
-                viewModel.confirmDelete(mode, skipCloudVerification)
+            onConfirmDelete = { mode, directReleaseConfirmed ->
+                viewModel.confirmDelete(mode, directReleaseConfirmed)
             },
         )
     }
@@ -795,7 +796,7 @@ private fun HyperOsMorePopupMenu(
                 )
                 HyperOsPopupRow(
                     icon = Icons.Rounded.CleaningServices,
-                    label = "仅删本地 · 小米原生释放",
+                    label = "仅删本地 · 保留云端",
                     tint = Color(0xFF6EE7B7),
                     enabled = canAct,
                     onClick = onReleaseLocalOnly,

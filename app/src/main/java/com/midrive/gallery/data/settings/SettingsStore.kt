@@ -26,6 +26,34 @@ class SettingsStore(context: Context) {
     private val _settings = MutableStateFlow(loadFromPrefs())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    // Stable across process restarts and token refreshes, rotated on account changes.
+    private var loginEpoch = prefs.getString("login_epoch", null)
+        ?: java.util.UUID.randomUUID().toString().also { prefs.edit().putString("login_epoch", it).apply() }
+
+    private var cachedScope: Pair<String, String>? = null
+
+    fun sessionScope(userId: String): String = synchronized(lock) {
+        cachedScope?.takeIf { it.first == userId }?.let { return it.second }
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$loginEpoch:$userId".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .also { cachedScope = userId to it }
+    }
+
+    fun resetAccountSettings() = synchronized(lock) {
+        cachedScope = null
+        loginEpoch = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("login_epoch", loginEpoch).apply()
+        update {
+            it.copy(
+                autoBackupEnabled = false,
+                selectedBackupBuckets = emptySet(),
+                useDirectDeleteIfGranted = false,
+                backupRootFolderName = DEFAULT_BACKUP_ROOT,
+            )
+        }
+    }
+
     fun current(): AppSettings = _settings.value
 
     fun update(transform: (AppSettings) -> AppSettings): AppSettings = synchronized(lock) {

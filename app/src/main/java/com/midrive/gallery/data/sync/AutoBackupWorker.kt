@@ -50,6 +50,8 @@ class AutoBackupWorker(
             return Result.success()
         }
 
+        val scope = inputData.getString(KEY_SCOPE) ?: return Result.success()
+        if (scope != repository.backupScope()) return Result.success()
         val isManual = inputData.getBoolean(KEY_IS_MANUAL, false)
         val settings = repository.settings.value
         if (!isManual && !settings.autoBackupEnabled) {
@@ -109,7 +111,7 @@ class AutoBackupWorker(
             var transientFailures = 0
 
             for ((index, item) in candidates.withIndex()) {
-                if (isStopped) break
+                if (isStopped || scope != repository.backupScope()) break
                 // Respect Android 15 dataSync rolling quota (6h/24h): cap a single worker slice at 45 minutes.
                 if (SystemClock.elapsedRealtime() - startElapsedMs >= MAX_RUN_DURATION_MS) {
                     break
@@ -140,6 +142,7 @@ class AutoBackupWorker(
 
                 try {
                     repository.uploadLocalUnifiedItemSerialized(
+                        scope = scope,
                         item = item,
                         respectExclusionList = true,
                         folderIdCache = folderCache,
@@ -248,28 +251,29 @@ class AutoBackupWorker(
         private const val MAX_RUN_DURATION_MS = 45L * 60L * 1000L
         private const val UNIQUE_WORK_ONCE = "midrive_auto_backup_once"
         private const val UNIQUE_WORK_PERIODIC = "midrive_auto_backup_periodic"
+        private const val KEY_SCOPE = "account_engine_scope"
         private const val KEY_IS_MANUAL = "is_manual"
 
-        fun enqueueOneTime(context: Context, wifiOnly: Boolean) {
+        fun enqueueOneTime(context: Context, wifiOnly: Boolean, scope: String) {
             val constraints = buildConstraints(wifiOnly)
             val request = OneTimeWorkRequestBuilder<AutoBackupWorker>()
                 .setConstraints(constraints)
-                .setInputData(workDataOf(KEY_IS_MANUAL to true))
+                .setInputData(workDataOf(KEY_SCOPE to scope, KEY_IS_MANUAL to true))
                 .build()
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(UNIQUE_WORK_ONCE, ExistingWorkPolicy.KEEP, request)
         }
 
-        fun syncPeriodicSchedule(context: Context, enabled: Boolean, wifiOnly: Boolean) {
+        fun syncPeriodicSchedule(context: Context, enabled: Boolean, wifiOnly: Boolean, scope: String?) {
             val workManager = WorkManager.getInstance(context.applicationContext)
-            if (!enabled) {
+            if (!enabled || scope == null) {
                 workManager.cancelUniqueWork(UNIQUE_WORK_PERIODIC)
                 return
             }
             val constraints = buildConstraints(wifiOnly)
             val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(6L, TimeUnit.HOURS)
                 .setConstraints(constraints)
-                .setInputData(workDataOf(KEY_IS_MANUAL to false))
+                .setInputData(workDataOf(KEY_SCOPE to scope, KEY_IS_MANUAL to false))
                 .build()
             workManager.enqueueUniquePeriodicWork(
                 UNIQUE_WORK_PERIODIC,

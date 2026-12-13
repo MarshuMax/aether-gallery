@@ -79,9 +79,10 @@ internal fun formatDeleteCompletedMessage(
     val isGallery = engineMode == CloudEngineMode.XIAOMI_GALLERY
     val base = when (result.mode) {
         DeleteMode.LOCAL_ONLY -> when {
+            result.directlyDeleted -> "已直接删除 ${result.succeededCount} 项本地副本，未移入系统回收站"
             result.usedNativeCloudRelease -> {
                 val freedLabel = if (result.freedBytes > 0L) "（腾出 ${formatBytes(result.freedBytes)}）" else ""
-                "已通过小米原生释放 ${result.succeededCount} 项$freedLabel，云端原件完整保留"
+                "已处理 ${result.succeededCount} 项本地文件$freedLabel，请在云相册核对原件"
             }
             isGallery -> "已将 ${result.succeededCount} 项移入手机系统回收站，小米云相册副本保留"
             else -> "已将 ${result.succeededCount} 项移入手机系统回收站，小米云盘副本保留"
@@ -357,7 +358,7 @@ class TimelineViewModel(
         }
     }
 
-    fun confirmDelete(mode: DeleteMode, skipCloudVerification: Boolean = false) {
+    fun confirmDelete(mode: DeleteMode, directReleaseConfirmed: Boolean = false) {
         val plan = _activeDeletePlan.value ?: return
         if (_isDeleting.value) return
         viewModelScope.launch {
@@ -367,7 +368,7 @@ class TimelineViewModel(
                 val result = repository.executeDelete(
                     items = plan.items,
                     mode = mode,
-                    skipCloudVerification = skipCloudVerification,
+                    directReleaseConfirmed = directReleaseConfirmed,
                 )
                 handleDeleteResult(result)
             } catch (e: Exception) {
@@ -737,14 +738,14 @@ class ViewerViewModel(
         }
     }
 
-    fun confirmDelete(mode: DeleteMode, skipCloudVerification: Boolean = false) {
+    fun confirmDelete(mode: DeleteMode, directReleaseConfirmed: Boolean = false) {
         val plan = _activeDeletePlan.value ?: return
         if (_isActionBusy.value) return
         viewModelScope.launch {
             _isActionBusy.value = true
             _deleteBlockedMessage.value = null
             try {
-                val result = repository.executeDelete(plan.items, mode, skipCloudVerification)
+                val result = repository.executeDelete(plan.items, mode, directReleaseConfirmed)
                 handleDeleteResult(result)
             } catch (e: Exception) {
                 _snackbarMessage.tryEmit("删除失败：${e.message ?: "未知错误"}")

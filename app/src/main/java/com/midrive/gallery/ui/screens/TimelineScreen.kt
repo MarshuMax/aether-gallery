@@ -788,6 +788,7 @@ fun TimelineScreen(
     val plan = activeDeletePlan
     if (plan != null) {
         DeleteConfirmSheet(
+            directEnabled = settings.useDirectDeleteIfGranted,
             plan = plan,
             isDeleting = isDeleting,
             blockedReason = deleteBlockedMessage,
@@ -796,8 +797,8 @@ fun TimelineScreen(
             focusedReleaseOnly = focusedReleaseMode,
             onCancelDeleting = viewModel::cancelActiveDelete,
             onDismiss = viewModel::dismissDeleteSheet,
-            onConfirmDelete = { mode, skipCloudVerification ->
-                viewModel.confirmDelete(mode, skipCloudVerification)
+            onConfirmDelete = { mode, directReleaseConfirmed ->
+                viewModel.confirmDelete(mode, directReleaseConfirmed)
             },
         )
     }

@@ -51,7 +51,11 @@ class CloudThumbnailFetcher(
     private val data: CloudThumbModel,
     private val options: Options,
     private val stripedLocks: Array<Mutex>,
+    private val currentScope: () -> String?,
 ) : Fetcher {
+
+    private val requestScope = currentScope()
+
 
     override suspend fun fetch(): FetchResult {
         val localUriStr = data.localContentUri
@@ -216,7 +220,9 @@ class CloudThumbnailFetcher(
         downloadToFile: suspend (File) -> Unit,
     ): SourceResult {
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        val cacheFile = File(cacheDir, cacheFileName)
+        val scope = requestScope ?: throw IOException("请先登录")
+        if (scope != currentScope()) throw IOException("会话已切换")
+        val cacheFile = File(cacheDir, "${scope}_$cacheFileName")
 
         if (cacheFile.exists() && cacheFile.length() > 0L) {
             runCatching { cacheFile.setLastModified(System.currentTimeMillis()) }
@@ -234,6 +240,7 @@ class CloudThumbnailFetcher(
         val fileLock = stripedLocks[stripeIndex]
         var wroteNewFile = false
         val result = fileLock.withLock {
+            if (scope != currentScope()) throw IOException("会话已切换")
             if (cacheFile.exists() && cacheFile.length() > 0L) {
                 runCatching { cacheFile.setLastModified(System.currentTimeMillis()) }
                 return@withLock SourceResult(
@@ -249,6 +256,7 @@ class CloudThumbnailFetcher(
             val tempFile = File(cacheDir, "${cacheFile.name}.${UUID.randomUUID()}.tmp")
             try {
                 downloadToFile(tempFile)
+                if (scope != currentScope()) throw IOException("会话已切换")
                 if (!tempFile.exists() || tempFile.length() <= 0L) {
                     throw IOException("Empty cloud media response for cacheKey=$cacheFileName")
                 }
@@ -281,32 +289,22 @@ class CloudThumbnailFetcher(
     private fun sanitizeCacheKey(raw: String): String =
         raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
-    private fun shortSha256(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return buildString(32) {
-            for (i in 0 until 16) {
-                val v = digest[i].toInt() and 0xFF
-                append(HEX_CHARS[v ushr 4])
-                append(HEX_CHARS[v and 0x0F])
-            }
-        }
-    }
-
-    class CloudThumbKeyer : Keyer<CloudThumbModel> {
+    class CloudThumbKeyer(private val currentScope: () -> String?) : Keyer<CloudThumbModel> {
         override fun key(data: CloudThumbModel, options: Options): String {
             val mode = if (data.preferFullResolution) "full" else "thumb"
             val localPart = data.localContentUri ?: ""
             val thumbPart = data.cloudThumbFileId ?: ""
-            val thumbUrlPart = data.cloudThumbUrl ?: ""
+            val thumbUrlPart = data.cloudThumbUrl?.let { shortSha256(it) }.orEmpty()
             val cloudPart = data.cloudFileId ?: ""
             val shaPart = data.sha1?.lowercase() ?: data.unifiedId
-            return "midrive:$mode:${data.isVideo}:$localPart:$thumbPart:$thumbUrlPart:$cloudPart:$shaPart"
+            return "midrive:${currentScope()}:$mode:${data.isVideo}:$localPart:$thumbPart:$thumbUrlPart:$cloudPart:$shaPart"
         }
     }
 
     class Factory(
         private val context: Context,
         private val cloudProvider: CloudStorageProvider,
+        private val currentScope: () -> String?,
     ) : Fetcher.Factory<CloudThumbModel> {
 
         private val stripedLocks = Array(64) { Mutex() }
@@ -321,6 +319,7 @@ class CloudThumbnailFetcher(
             data = data,
             options = options,
             stripedLocks = stripedLocks,
+            currentScope = currentScope,
         )
     }
 
@@ -334,6 +333,17 @@ class CloudThumbnailFetcher(
 
         private val writeCounter = java.util.concurrent.atomic.AtomicInteger(0)
         private val evictInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        private fun shortSha256(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            return buildString(32) {
+                for (i in 0 until 16) {
+                    val v = digest[i].toInt() and 0xFF
+                    append(HEX_CHARS[v ushr 4])
+                    append(HEX_CHARS[v and 0x0F])
+                }
+            }
+        }
 
         private fun evictLruIfNeeded(cacheDir: File) {
             if (!evictInProgress.compareAndSet(false, true)) return
