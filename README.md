@@ -48,7 +48,7 @@ Aether 做的事情很单纯：**把原图和原视频原原本本传到云端�
 ## 最小可用步骤
 
 1. **安装 APK**
-   - 从 [Releases](https://github.com/MarshuMax/aether-gallery/releases) 获取对应架构的安装包：现代小米手机选 `arm64-v8a`，不确定机型选 `universal`；想和原版并存测试选 `preview`（包名 `com.midrive.gallery.preview`，桌面名「Aether 预览版」）。
+   - 从 [Releases](https://github.com/MarshuMax/aether-gallery/releases) 获取对应架构的安装包：现代小米手机选 `arm64-v8a`，不确定机型选 `universal`。
    - 如果仓库未配置发布签名密钥，Release 提供的是已做 16 KB 对齐的 `-unsigned.apk`，下载后用自己的密钥通过 `apksigner` 签名即可安装。
 2. **授予必要权限**
    - 打开 Aether，按提示授予「照片和视频」以及「访问媒体位置」权限（Android 10+ 缺少媒体位置权限时系统会抹掉 EXIF 中的 GPS 字段，Aether 会拒绝上传残缺副本）。
@@ -121,8 +121,7 @@ cargo test --manifest-path rust-core/Cargo.toml
 ./gradlew :core:micloud:test :app:testDebugUnitTest
 
 # 2. 构建 Release APK（仓库已内置 16 KB 对齐的 arm64-v8a / armeabi-v7a .so）
-./gradlew :app:assembleRelease                     # 正式版（com.midrive.gallery）
-./gradlew -PaetherPreview=true :app:assembleRelease # 并存预览版（com.midrive.gallery.preview）
+./gradlew :app:assembleRelease                        # 通用 Release APK（com.midrive.gallery）
 ./gradlew -PaetherAbiSplits=true :app:assembleRelease # 按架构拆包 + 通用包
 ```
 
@@ -147,8 +146,8 @@ cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniL
 
 ## GitHub Actions CI 与自动多平台 Release
 
-- **持续测试（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送 `main` / `fix/**` / `feat/**` 或提交 PR 时自动跑通全部 Rust 与 Kotlin 单测、验证仓库内 `.so` 的 16 KB ELF 对齐，并试构建正式版与预览版 Release APK 及 `zipalign -c -P 16 4` 校验。
-- **自动多平台 Release（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 Actions 页面手动触发时，先跑通全量测试，再矩阵编译 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三个架构的 16 KB 对齐 `libaether_core.so`，并自动发布分架构 APK、通用 APK、预览版 APK 与 `SHA256SUMS.txt`。
+- **持续测试（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送 `main` / `fix/**` / `feat/**` 或提交 PR 时自动跑通全部 Rust 与 Kotlin 单测、验证仓库内 `.so` 的 16 KB ELF 对齐，并试构建 Release APK 及 `zipalign -c -P 16 4` 校验。
+- **自动多平台 Release（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 Actions 页面手动触发时，先跑通全量测试，再矩阵编译 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三个架构的 16 KB 对齐 `libaether_core.so`，并自动发布分架构 APK、通用 APK 与 `SHA256SUMS.txt`。
 
 如需自动签名发布的 APK，在仓库 `Settings → Secrets and variables → Actions` 配置以下 Secrets（未配置时自动产出 16 KB 对齐的 `-unsigned.apk`）：
 
@@ -158,4 +157,3 @@ cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniL
 | `AETHER_KEYSTORE_PASSWORD` | Keystore 密码 |
 | `AETHER_KEY_ALIAS` | Key 别名 |
 | `AETHER_KEY_PASSWORD` | Key 密码（留空则复用 Keystore 密码） |
-| `AETHER_PREVIEW_*`（可选） | 如需预览版使用独立签名密钥，可按同名加 `PREVIEW_` 配置 |

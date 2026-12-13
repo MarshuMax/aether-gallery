@@ -48,7 +48,7 @@ Aether exists to do one job cleanly: **upload untouched originals to the cloud, 
 ## Quick Start
 
 1. **Install the APK**
-   - Grab the right build from [Releases](https://github.com/MarshuMax/aether-gallery/releases): `arm64-v8a` for modern Xiaomi/Android phones, `universal` if unsure, or `preview` (`com.midrive.gallery.preview`) to test side-by-side without touching the main package.
+   - Grab the right build from [Releases](https://github.com/MarshuMax/aether-gallery/releases): `arm64-v8a` for modern Xiaomi/Android phones, or `universal` if unsure.
    - If release signing secrets are not set on the repository, the published APKs are 16 KB aligned `-unsigned.apk` files ready to sign with your own keystore via `apksigner`.
 2. **Grant Required Permissions**
    - Grant **Photos & Videos** and **Access Media Location** (`ACCESS_MEDIA_LOCATION`). On Android 10+, without media-location access the OS strips EXIF GPS bytes on read; Aether refuses to upload redacted copies.
@@ -121,8 +121,7 @@ cargo test --manifest-path rust-core/Cargo.toml
 ./gradlew :core:micloud:test :app:testDebugUnitTest
 
 # 2. Build Release APKs (16 KB aligned arm64-v8a & armeabi-v7a .so are bundled)
-./gradlew :app:assembleRelease                        # Main package (com.midrive.gallery)
-./gradlew -PaetherPreview=true :app:assembleRelease   # Preview package (com.midrive.gallery.preview)
+./gradlew :app:assembleRelease                        # Standard Release APK (com.midrive.gallery)
 ./gradlew -PaetherAbiSplits=true :app:assembleRelease # Per-ABI splits + universal APK
 ```
 
@@ -147,8 +146,8 @@ cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniL
 
 ## GitHub Actions CI & Multi-Platform Release
 
-- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on pushes to `main` / `fix/**` / `feat/**` and PRs to `main`. Executes all Rust & Kotlin unit tests, checks 16 KB (`0x4000`) ELF alignment on prebuilt `.so` files, and verifies Release + Preview APK builds with `zipalign -c -P 16 4`.
-- **Multi-Platform Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Triggered on `v*` tags (e.g., `v2.4.2`) or manually via `workflow_dispatch`. Runs the full test suite, matrix-compiles 16 KB aligned `libaether_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, packages per-ABI + universal + preview APKs with `SHA256SUMS.txt`, and publishes a GitHub Release.
+- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on pushes to `main` / `fix/**` / `feat/**` and PRs to `main`. Executes all Rust & Kotlin unit tests, checks 16 KB (`0x4000`) ELF alignment on prebuilt `.so` files, and verifies the Release APK build with `zipalign -c -P 16 4`.
+- **Multi-Platform Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Triggered on `v*` tags (e.g., `v2.4.2`) or manually via `workflow_dispatch`. Runs the full test suite, matrix-compiles 16 KB aligned `libaether_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, packages per-ABI + universal APKs with `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 To enable automatic APK signing in GitHub Releases, configure these repository Secrets under `Settings → Secrets and variables → Actions` (otherwise 16 KB aligned `-unsigned.apk` files are published):
 
@@ -158,4 +157,3 @@ To enable automatic APK signing in GitHub Releases, configure these repository S
 | `AETHER_KEYSTORE_PASSWORD` | Keystore password |
 | `AETHER_KEY_ALIAS` | Signing key alias |
 | `AETHER_KEY_PASSWORD` | Key password (defaults to keystore password if omitted) |
-| `AETHER_PREVIEW_*` (optional) | Separate signing secrets for Preview APKs (`AETHER_PREVIEW_KEYSTORE_BASE64`, etc.) |

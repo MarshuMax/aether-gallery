@@ -92,7 +92,7 @@ jobs:
             app/build/test-results/testDebugUnitTest/TEST-*.xml
 
   android-build-verify:
-    name: Release & Preview Build Verification
+    name: Release Build Verification
     runs-on: ubuntu-latest
     needs: [rust-test, android-unit-test]
     steps:
@@ -116,7 +116,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build and 16 KB verify Release & Preview APKs
+      - name: Build and 16 KB verify Release APK
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -129,17 +129,11 @@ jobs:
             dist-ci/Aether-release-aligned-unsigned.apk
           "$ZIPALIGN" -c -P 16 4 dist-ci/Aether-release-aligned-unsigned.apk
 
-          ./gradlew -PaetherPreview=true :app:assembleRelease --stacktrace
-          "$ZIPALIGN" -f -P 16 4 \
-            app/build/outputs/apk/release/app-release-unsigned.apk \
-            dist-ci/Aether-preview-aligned-unsigned.apk
-          "$ZIPALIGN" -c -P 16 4 dist-ci/Aether-preview-aligned-unsigned.apk
-
           ls -lh dist-ci/
 
-      - name: Upload CI unsigned aligned APKs
+      - name: Upload CI unsigned aligned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ci-aligned-unsigned-apks
+          name: ci-aligned-unsigned-apk
           retention-days: 7
           path: dist-ci/*.apk

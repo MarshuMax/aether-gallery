@@ -15,11 +15,6 @@ on:
         type: boolean
         required: false
         default: false
-      include_preview:
-        description: "Also build and attach side-by-side Preview APKs (com.midrive.gallery.preview)"
-        type: boolean
-        required: false
-        default: true
 
 permissions:
   contents: write
@@ -204,22 +199,19 @@ jobs:
             else
               IS_PRE="false"
             fi
-            INC_PREVIEW="true"
           else
             TAG="${{ inputs.tag_name }}"
             if [ -z "$TAG" ]; then
               TAG="v${APP_VER}"
             fi
             IS_PRE="${{ inputs.prerelease }}"
-            INC_PREVIEW="${{ inputs.include_preview }}"
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$APP_VER" >> "$GITHUB_OUTPUT"
           echo "version_code=$APP_CODE" >> "$GITHUB_OUTPUT"
           echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
-          echo "include_preview=$INC_PREVIEW" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=$TAG version=$APP_VER ($APP_CODE) prerelease=$IS_PRE include_preview=$INC_PREVIEW"
+          echo "Resolved release: tag=$TAG version=$APP_VER ($APP_CODE) prerelease=$IS_PRE"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -245,12 +237,7 @@ jobs:
           MAIN_KS_PASS: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
           MAIN_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
           MAIN_KEY_PASS: ${{ secrets.AETHER_KEY_PASSWORD }}
-          PREV_KS_B64: ${{ secrets.AETHER_PREVIEW_KEYSTORE_BASE64 }}
-          PREV_KS_PASS: ${{ secrets.AETHER_PREVIEW_KEYSTORE_PASSWORD }}
-          PREV_KEY_ALIAS: ${{ secrets.AETHER_PREVIEW_KEY_ALIAS }}
-          PREV_KEY_PASS: ${{ secrets.AETHER_PREVIEW_KEY_PASSWORD }}
           TAG: ${{ steps.meta.outputs.tag }}
-          INCLUDE_PREVIEW: ${{ steps.meta.outputs.include_preview }}
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -266,18 +253,6 @@ jobs:
           if [ -n "${MAIN_KS_B64:-}" ] && [ -n "${MAIN_KS_PASS:-}" ] && [ -n "${MAIN_KEY_ALIAS:-}" ]; then
             printf '%s' "$MAIN_KS_B64" | tr -d '\r\n ' | base64 -d > "$TMP_DIR/main.keystore"
             HAS_MAIN_SIGN="true"
-          fi
-
-          HAS_PREV_SIGN="false"
-          if [ -n "${PREV_KS_B64:-}" ] && [ -n "${PREV_KS_PASS:-}" ] && [ -n "${PREV_KEY_ALIAS:-}" ]; then
-            printf '%s' "$PREV_KS_B64" | tr -d '\r\n ' | base64 -d > "$TMP_DIR/preview.keystore"
-            HAS_PREV_SIGN="true"
-          elif [ "$HAS_MAIN_SIGN" = "true" ]; then
-            cp "$TMP_DIR/main.keystore" "$TMP_DIR/preview.keystore"
-            PREV_KS_PASS="$MAIN_KS_PASS"
-            PREV_KEY_ALIAS="$MAIN_KEY_ALIAS"
-            PREV_KEY_PASS="${MAIN_KEY_PASS:-$MAIN_KS_PASS}"
-            HAS_PREV_SIGN="true"
           fi
 
           finalize_apk() {
@@ -309,7 +284,7 @@ jobs:
             fi
           }
 
-          # 1. Build Main Multi-ABI APKs (com.midrive.gallery)
+          # 1. Build Multi-ABI APKs (com.midrive.gallery)
           rm -f app/build/outputs/apk/release/*.apk
           ./gradlew -PaetherAbiSplits=true :app:assembleRelease --stacktrace
           for abi in universal arm64-v8a armeabi-v7a x86_64; do
@@ -319,24 +294,11 @@ jobs:
               "$TMP_DIR/main.keystore" "${MAIN_KS_PASS:-}" "${MAIN_KEY_ALIAS:-}" "${MAIN_KEY_PASS:-}"
           done
 
-          # 2. Build Side-by-Side Preview APKs (com.midrive.gallery.preview)
-          if [ "$INCLUDE_PREVIEW" = "true" ]; then
-            rm -f app/build/outputs/apk/release/*.apk
-            ./gradlew -PaetherPreview=true -PaetherAbiSplits=true :app:assembleRelease --stacktrace
-            for abi in universal arm64-v8a; do
-              raw="app/build/outputs/apk/release/app-${abi}-release-unsigned.apk"
-              test -f "$raw"
-              finalize_apk "$raw" "Aether-${TAG}-preview-${abi}" "$HAS_PREV_SIGN" \
-                "$TMP_DIR/preview.keystore" "${PREV_KS_PASS:-}" "${PREV_KEY_ALIAS:-}" "${PREV_KEY_PASS:-}"
-            done
-          fi
-
-          # 3. Generate SHA256SUMS.txt
+          # 2. Generate SHA256SUMS.txt
           (cd "$OUT_DIR" && sha256sum *.apk > SHA256SUMS.txt)
           cat "$OUT_DIR/SHA256SUMS.txt"
 
           echo "main_signed=$HAS_MAIN_SIGN" >> "$GITHUB_OUTPUT"
-          echo "preview_signed=$HAS_PREV_SIGN" >> "$GITHUB_OUTPUT"
 
       - name: Clean up temporary keystore files
         if: always()
@@ -350,7 +312,6 @@ jobs:
           VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           IS_PRE: ${{ steps.meta.outputs.prerelease }}
           MAIN_SIGNED: ${{ steps.build_apks.outputs.main_signed }}
-          PREVIEW_SIGNED: ${{ steps.build_apks.outputs.preview_signed }}
         run: |
           set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
@@ -365,9 +326,6 @@ jobs:
             echo "| \`Aether-${TAG}-armeabi-v7a*.apk\` | \`com.midrive.gallery\` | \`armeabi-v7a\` | Legacy 32-bit ARM Android devices |"
             echo "| \`Aether-${TAG}-x86_64*.apk\` | \`com.midrive.gallery\` | \`x86_64\` | Android Emulators / Chromebooks / WSA |"
             echo "| \`Aether-${TAG}-universal*.apk\` | \`com.midrive.gallery\` | All ABIs | Universal single APK (arm64-v8a + armeabi-v7a + x86_64) |"
-            if [ "${{ steps.meta.outputs.include_preview }}" = "true" ]; then
-              echo "| \`Aether-${TAG}-preview-*.apk\` | \`com.midrive.gallery.preview\` | \`arm64-v8a\` / Universal | Side-by-side Preview build |"
-            fi
             echo ""
             if [ "$MAIN_SIGNED" = "true" ]; then
               echo "> Release APKs are **16 KB aligned and signed** via repository release secrets."

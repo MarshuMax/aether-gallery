@@ -6,7 +6,6 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val previewInstall = providers.gradleProperty("aetherPreview").orNull == "true"
 val enableAbiSplits = providers.gradleProperty("aetherAbiSplits").orNull == "true"
 
 android {
@@ -20,11 +19,6 @@ android {
         targetSdk = 35
         versionCode = 14
         versionName = "2.4.2"
-        if (previewInstall) {
-            applicationIdSuffix = ".preview"
-            versionNameSuffix = "-preview"
-        }
-        manifestPlaceholders["aetherLabel"] = if (previewInstall) "Aether 预览版" else "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
