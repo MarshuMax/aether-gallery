@@ -1353,6 +1353,12 @@ class SettingsViewModel(
         }
     }
 
+    fun setAutoCheckUpdateEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoCheckUpdateEnabled = enabled) }
+        }
+    }
+
     fun triggerIncrementalBackupNow() {
         if (!accountState.value.isLoggedIn) {
             _snackbarMessage.tryEmit("请先登录小米账号后再执行备份")

@@ -97,6 +97,10 @@ class SettingsStore(context: Context) {
                     KEY_HYPEROS_WARNING_DISMISSED,
                     defaults.hyperOsConflictWarningDismissed,
                 ),
+                autoCheckUpdateEnabled = prefs.getBoolean(
+                    KEY_AUTO_CHECK_UPDATE_ENABLED,
+                    defaults.autoCheckUpdateEnabled,
+                ),
             ),
         )
     }
@@ -115,6 +119,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_USE_DIRECT_DELETE, settings.useDirectDeleteIfGranted)
             .putInt(KEY_GRID_COLUMN_COUNT, settings.gridColumnCount)
             .putBoolean(KEY_HYPEROS_WARNING_DISMISSED, settings.hyperOsConflictWarningDismissed)
+            .putBoolean(KEY_AUTO_CHECK_UPDATE_ENABLED, settings.autoCheckUpdateEnabled)
             .apply()
     }
 
@@ -237,6 +242,7 @@ class SettingsStore(context: Context) {
         private const val KEY_USE_DIRECT_DELETE = "use_direct_delete_if_granted"
         private const val KEY_GRID_COLUMN_COUNT = "grid_column_count"
         private const val KEY_HYPEROS_WARNING_DISMISSED = "hyperos_conflict_warning_dismissed"
+        private const val KEY_AUTO_CHECK_UPDATE_ENABLED = "auto_check_update_enabled"
         private const val KEY_LAST_CLOUD_SYNC_PREFIX = "last_cloud_sync_ms_"
         private const val KEY_GALLERY_ALBUM_MAP_JSON = "gallery_album_map_json"
         private const val KEY_GALLERY_ALBUM_CACHE_MS = "gallery_album_cache_ms"

@@ -1,6 +1,7 @@
 package com.midrive.gallery.di
 
 import android.content.Context
+import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -13,6 +14,7 @@ import com.midrive.core.micloud.auth.MiAuthClient
 import com.midrive.core.micloud.drive.MiCloudDriveClient
 import com.midrive.core.micloud.gallery.MiCloudGalleryClient
 import com.midrive.core.micloud.model.MiAuthSession
+import com.midrive.gallery.BuildConfig
 import com.midrive.gallery.data.auth.SecureTokenStore
 import com.midrive.gallery.data.local.db.AppDatabase
 import com.midrive.gallery.data.local.mediastore.IncrementalSha1Hasher
@@ -25,7 +27,9 @@ import com.midrive.gallery.data.sync.GalleryRepositoryImpl
 import com.midrive.gallery.data.sync.RoutingCloudProvider
 import com.midrive.gallery.data.sync.SafeDeleteCoordinator
 import com.midrive.gallery.data.sync.UnifiedReconciler
+import com.midrive.gallery.data.update.AppUpdateManager
 import com.midrive.gallery.domain.AppContainerApi
+import com.midrive.gallery.domain.AppUpdateManagerApi
 import com.midrive.gallery.domain.GalleryRepositoryApi
 import okhttp3.OkHttpClient
 import java.io.File
@@ -217,6 +221,16 @@ class AppContainer(context: Context) : AppContainerApi {
 
     override val locationResolver: com.midrive.gallery.domain.DayLocationResolverApi by lazy {
         com.midrive.gallery.data.media.MediaLocationResolver(appContext)
+    }
+
+    override val updateManager: AppUpdateManagerApi by lazy {
+        AppUpdateManager(
+            okHttpClient = okHttpClient,
+            updatesDir = File(appContext.cacheDir, "updates"),
+            currentVersionName = BuildConfig.VERSION_NAME,
+            supportedAbisProvider = { Build.SUPPORTED_ABIS.toList() },
+            isAutoCheckEnabled = { settingsStore.current().autoCheckUpdateEnabled },
+        )
     }
 
     @OptIn(UnstableApi::class)

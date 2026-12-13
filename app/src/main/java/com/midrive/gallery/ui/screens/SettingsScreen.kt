@@ -39,11 +39,13 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhotoAlbum
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -90,6 +92,7 @@ import com.midrive.gallery.ui.LocalAppContainer
 import com.midrive.gallery.ui.components.CloudEngineOptionCard
 import com.midrive.gallery.ui.components.QuotaUsageBar
 import com.midrive.gallery.ui.components.StatusBadgeChip
+import com.midrive.gallery.ui.components.UpdateCheckRow
 import com.midrive.gallery.ui.state.SettingsViewModel
 import com.midrive.gallery.ui.state.singleViewModelFactory
 import com.midrive.gallery.ui.theme.HyperOsBlue
@@ -111,6 +114,7 @@ private fun checkAllFilesAccessGranted(): Boolean {
 fun SettingsScreen(
     onOpenLogin: () -> Unit,
     onNavigateToAlbums: () -> Unit,
+    onOpenAbout: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val container = LocalAppContainer.current
@@ -125,6 +129,7 @@ fun SettingsScreen(
     val exclusionList by viewModel.exclusionList.collectAsStateWithLifecycle()
     val pendingOpCount by viewModel.pendingOperationCount.collectAsStateWithLifecycle()
     val isRefreshingQuota by viewModel.isRefreshingQuota.collectAsStateWithLifecycle()
+    val updateState by container.updateManager.uiState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var hasAllFilesAccess by remember { mutableStateOf(checkAllFilesAccessGranted()) }
@@ -722,6 +727,44 @@ fun SettingsScreen(
                 }
             }
 
+            item(key = "section_updates") {
+                SettingsSectionCard(title = "应用更新") {
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.Update,
+                        title = "启动时自动检查更新",
+                        subtitle = "每次打开应用时静默检查 GitHub Releases，发现新版本时弹窗提醒",
+                        checked = settings.autoCheckUpdateEnabled,
+                        onCheckedChange = viewModel::setAutoCheckUpdateEnabled,
+                    )
+                    HorizontalDivider(
+                        color = semantics.subtleDivider,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                    UpdateCheckRow(
+                        updateState = updateState,
+                        onCheckOrOpen = {
+                            if (updateState.hasAvailableUpdate) {
+                                container.updateManager.openDialogIfAvailable()
+                            } else {
+                                container.updateManager.checkForUpdateManually()
+                            }
+                        },
+                    )
+                }
+            }
+
+            item(key = "section_about") {
+                SettingsSectionCard(title = "关于") {
+                    SettingsClickRow(
+                        icon = Icons.Rounded.Info,
+                        title = "关于 Aether",
+                        subtitle = "项目简介、HyperOS 4 相册拆解文章、开源仓库与反馈",
+                        trailingText = "v${com.midrive.gallery.BuildConfig.VERSION_NAME}",
+                        onClick = onOpenAbout,
+                    )
+                }
+            }
+
             item(key = "app_footer") {
                 val rustActive = com.midrive.gallery.rust.AetherNative.isAvailable
                 val rustVersion = com.midrive.gallery.rust.AetherNative.engineVersionOrFallback()
@@ -943,6 +986,7 @@ private fun SettingsClickRow(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
+    trailingText: String? = null,
 ) {
     Row(
         modifier = Modifier
@@ -966,6 +1010,13 @@ private fun SettingsClickRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!trailingText.isNullOrBlank()) {
+            Text(
+                text = trailingText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Icon(

@@ -207,6 +207,7 @@ data class AppSettings(
     val protectCloudOriginals: Boolean = true,
     val gridColumnCount: Int = 4,
     val hyperOsConflictWarningDismissed: Boolean = false,
+    val autoCheckUpdateEnabled: Boolean = true,
 )
 
 data class AccountUiState(
@@ -338,5 +339,6 @@ interface AppContainerApi {
     val repository: GalleryRepositoryApi
     val imageLoader: coil.ImageLoader
     val locationResolver: DayLocationResolverApi
+    val updateManager: AppUpdateManagerApi
     fun createCloudMediaDataSourceFactory(): androidx.media3.datasource.DataSource.Factory
 }
