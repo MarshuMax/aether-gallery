@@ -5,24 +5,17 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Main stylized cloud silhouette (safe inside 66dp adaptive icon zone) -->
+    <!-- Monochrome Android 13+ themed icon: stylized "A" peak + sun -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M34,71h40c7.18,0 13,-5.52 13,-12.33c0,-6.26 -4.92,-11.43 -11.27,-12.22C74.05,37.82 66.22,31.5 56.75,31.5c-8.35,0 -15.46,5.12 -18.21,12.34C31.02,44.44 25,50.45 25,57.83C25,65.1 29.03,71 34,71z" />
+        android:pathData="M67.5,38.5m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
 
-    <!-- Minimalist gallery sun inside cloud -->
     <path
-        android:fillColor="#FF0D84FF"
-        android:pathData="M45.5,47.5m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
-
-    <!-- Minimalist twin gallery mountains inside cloud -->
-    <path
-        android:fillColor="#FF0D84FF"
-        android:pathData="M36,64.5L47.5,52.5L55.5,60.5L63.5,50.5L74.5,64.5Z" />
-
-    <!-- Subtle lighter accent on secondary mountain peak -->
-    <path
-        android:fillAlpha="0.28"
         android:fillColor="#FFFFFFFF"
-        android:pathData="M63.5,50.5L55.5,60.5L60.2,64.5L74.5,64.5Z" />
+        android:pathData="M53.5,43.5C50.6,43.5 48.2,45.2 46.7,47.8L31.5,73.5H41.5L53.5,53.2L65.5,73.5H75.5L60.3,47.8C58.8,45.2 56.4,43.5 53.5,43.5Z" />
+
+    <path
+        android:fillAlpha="0.65"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M28,74.5C37,68.5 47,67.5 56,70.5C64,73.2 72,74.8 80,74.5V77.5H28Z" />
 </vector>

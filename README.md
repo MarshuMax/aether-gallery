@@ -1,64 +1,132 @@
-# Aether Gallery (`com.midrive.gallery`)
+<!-- markdownlint-disable MD041 MD028 MD033 -->
+<p align="center">
+  <img src="docs/assets/logo.png" width="112" alt="Aether">
+</p>
 
-> 面向小米 / HyperOS 设备的独立 Android 相册（Kotlin + Jetpack Compose + Rust JNI 核心），解决原版相册“双向联动删除”痛点，提供**单向安全释放本地原图（按需取回云端原件）**、**三态视图筛选**、**双云端引擎切换**与 **HyperOS 4 风格时间轴滑块定位**。
+<h1 align="center">Aether</h1>
 
-## 2.4.2 使用前须知
+<p align="center">
+  给小米 / HyperOS 用的独立相册客户端：原图原样存云端，本地只留缩略图或直接释放原件，不触发双向联动删云端。
+</p>
 
-- 预览包使用 `com.midrive.gallery.preview`，版本号 14。使用同一预览证书签名后可以升级 2.4.1 预览版。与原版 2.4.0 并存时会共用系统媒体库和同一账号的云数据，避免同时开启两套自动备份。
-- 默认开启「设置 → 保护云端原件」。Aether 阻止移入云端回收站、彻底删除、双向删除和可能引起系统联动的手机回收站操作。关闭保护只在当前进程有效，换账号或切换云端引擎后也会恢复。旧版未完成的云端删除任务作废，刷新和重新登录均不会续删。
-- 要释放本地原件，请只选择「可释放」项目。需要 Android 11 或以上、所有文件访问权限、「允许直接释放本地原件」开关及当次确认。直接释放不会进入手机回收站。其他客户端和 HyperOS 的同步操作不受 Aether 控制。
-- 普通上传、秒传及直接释放前都会从云端完整回读文件，逐块核对大小和 SHA-1。每次核对额外消耗约一份原件大小的下载流量，建议连接 Wi-Fi。回读不创建相册文件。若网络中断或内容不符，保留本地原件，不自动删除云端对象。出现冲突时请刷新索引并核对，同名文件可更名后再传。
-- 从旧版升级后会重新检查本地媒体。已识别的小米缩略图不会出现在「仅本地」或被上传。无法读取标记的文件会暂缓展示和备份，下次扫描重新检查。没有任何标记的压缩副本需要结合云端索引判断，无法仅凭文件大小准确识别。
-- 点击「下载原图」后，新文件在写入、回读通过后才对系统相册可见。保留旧文件，重名时系统可能加上序号。系统小米相册的缩略图回显取决于设备和同步状态。
-- 临时解锁后，包含多份云端副本的合并项仍会阻止删除。仅删云端时，保留副本可能位于公共目录 `Pictures/云翼本地保留/` 或 `Movies/云翼本地保留/`。请检查其他同步工具是否会重新上传。
+<p align="center">
+  <a href="README.md">中文</a> · <a href="README.en.md">English</a>
+</p>
 
-## 核心特性
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-10--16%20(API%2029--35)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10-16">
+  <img src="https://img.shields.io/badge/Rust%20Core-16%20KB%20Aligned-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 16 KB Aligned">
+  <a href="https://github.com/MarshuMax/aether-gallery/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MarshuMax/aether-gallery/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/MarshuMax/aether-gallery/releases"><img src="https://img.shields.io/github/v/release/MarshuMax/aether-gallery?style=flat-square&color=2563EB" alt="Release"></a>
+</p>
 
-- **双云端存储引擎无缝切换**
-  - **小米云相册引擎（默认）**：直连 `i.mi.com/gallery/` 官方云相册，复用原相册云端索引与缩略图体系，上传与下载原图均与官方相册互通。
-  - **小米云盘引擎（独立网盘）**：直连 `i.mi.com/drive/v2` 备份至 `/PhotoVault/`，与系统相册双向同步完全解耦，支持客户端 WebP 缩略图缓存。
-- **安全三选一删除与「原地瘦身」释放空间**
-  - **仅删本地原图 · 保留云端** 直接释放前逐项核对云端内容及本地实际文件。云端原件不可验证或本地发生修改时保留原片。
-  - **仅删云端 · 保留本地**：先写入本地防重传黑名单（`upload_exclusion_list`），再软删至云端回收站。
-  - **本地与云端一起删除** 需临时关闭保护并二次确认，失败或中断后请刷新核对，后台不会自动重试。
-- **四态快速筛选**：`全部` / `可释放（双端均有）` / `仅本地` / `仅云端`，并在卡片与相册页展示直观的存储统计柱状图、同步进度条与通知栏实时进度。
-- **HyperOS 4 时间轴快速定位**：右侧动态方向胶囊滑块 + 悬浮毛玻璃「时间 · 拍摄地点/相册 · 列表进度」气泡 + 年/月比例标尺 + 按需 EXIF/视频 GPS 逆地理编码日期标题（`5月26日 | 北京市, 顺义区`）。
-- **Rust 原生核心 (`rust-core`)**：基于 JNI 的流式 SHA-1/MD5/分段校验、KSS 分片元数据计算与防误删对账核验，双架构（`arm64-v8a` / `armeabi-v7a`）已按 Android 15+ 要求完成 16 KB (`0x4000`) ELF 对齐。
-- **隐私安全边界**：仅扫描 Android 公共 `MediaStore.Images` / `MediaStore.Video`，天然隔离、绝不触碰原版小米相册的 `MIUI/Gallery/cloud/secretAlbum` 私密相册目录及 `.sa`/`.sav`/`.lsa` 加密文件。
+> [!IMPORTANT]
+> Aether 是非官方第三方开源客户端，与小米科技有限责任公司（Xiaomi）无任何关联或背书关系。项目仅用于个人学习与设备空间管理，涉及任何文件清理操作前，请先对重要原件留好独立备份。
+
+> [!IMPORTANT]
+> 自 2.4.2 起，**「设置 → 保护云端原件」默认开启**。在此状态下，应用会从界面到底层接口同时阻止一切云端删除、彻底删除、双向删除以及可能引发 HyperOS 同步联动的系统回收站操作，只允许释放经过逐字节校验的本地原件。临时解锁仅在当前进程生效，重启应用、换号或切换引擎后自动重新上锁。
+
+## 为什么做这个项目
+
+用小米手机开着小米云相册，时间久了机身存储迟早见底。真正想动手清空间时，很容易碰到几个让人头疼的问题：
+
+- **双向联动删原片**：系统相册里把手机上的原图删掉，云端那份也会跟着进回收站；想单向腾出手机空间，反而提心吊胆。
+- **缩略图和原图混在一起**：系统优化存储后，本地留着一大堆几十 KB 的压缩缩略图和转码后的 720p 视频，不看详情很难分清哪些已经安全在云端、哪些还是没上传的本地原片。
+- **怕缩略图把原片顶包**：如果工具没认出小米自带的缩略图（包括无 `ext` 的 EXIF `{"sha1":"..."}` 或 MP4 里的 `com.xiaomi.micloud.sha1`），轻则把缩略图标成「仅本地」误导你，重则把压缩版又传回云端。
+
+Aether 做的事情很单纯：**把原图和原视频原原本本传到云端，本地只留缩略图或直接释放本地原件；云端原件不动，需要时再随时把完整原图拉回手机。**
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/assets/screenshot-timeline.png" width="23%" alt="时间轴与四态筛选">
+  <img src="docs/assets/screenshot-release.png" width="23%" alt="安全释放手机空间">
+  <img src="docs/assets/screenshot-albums.png" width="23%" alt="相册与云端覆盖率">
+  <img src="docs/assets/screenshot-settings.png" width="23%" alt="双引擎与原件保护设置">
+</p>
+
+## 最小可用步骤
+
+1. **安装 APK**
+   - 从 [Releases](https://github.com/MarshuMax/aether-gallery/releases) 获取对应架构的安装包：现代小米手机选 `arm64-v8a`，不确定机型选 `universal`；想和原版并存测试选 `preview`（包名 `com.midrive.gallery.preview`，桌面名「Aether 预览版」）。
+   - 如果仓库未配置发布签名密钥，Release 提供的是已做 16 KB 对齐的 `-unsigned.apk`，下载后用自己的密钥通过 `apksigner` 签名即可安装。
+2. **授予必要权限**
+   - 打开 Aether，按提示授予「照片和视频」以及「访问媒体位置」权限（Android 10+ 缺少媒体位置权限时系统会抹掉 EXIF 中的 GPS 字段，Aether 会拒绝上传残缺副本）。
+   - 如果要在云相册模式下直接释放本地原件，还需要在系统设置里授予「所有文件访问权限」，并在应用「设置」里打开「允许直接释放本地原件」。
+3. **登录小米账号**
+   - 在应用内通过网页、扫码或短信登录小米账号。默认使用**小米云相册模式**（直连 `i.mi.com/gallery/`，直接复用系统云相册索引和缩略图）；如果不想和系统相册沾边，可以在「设置」里切到**小米云盘模式**（独立备份到网盘 `/PhotoVault/` 目录）。
+4. **等待首轮扫描与云端全量索引完成**
+   - 首次登录时，本地 MediaStore 扫描和云端全量索引回填会在后台分批进行。索引未拉完前，Aether 会主动禁止上传和系统回收站删除，避免误判或重复上传。
+5. **开始释放空间或增量备份**
+   - **释放本地原件**：切到顶部 **「可释放」** 标签（双端 SHA-1 与字节数完全一致的原件），勾选后点释放并做当次确认。Aether 会在 Wi-Fi 下先把云端原件完整回读校验一遍，确认字节和 SHA-1 无误后再直接清理本地原件（不进系统回收站）。
+   - **上传本地新片**：切到 **「仅本地」** 标签（已识别的小米压缩缩略图和缩略视频不会出现在这里），点上传或开启按相册自动备份。上传完成后同样会从云端回读验真，确认云端拿到的是完整原片才标记为双端同步。
+   - **按需取回原图**：在 **「仅云端」** 里浏览轻量缩略图，点「下载原图」即可把原件拉回相册；新文件会校验 SHA-1 后以独立文件写入，不会覆盖本地原有文件。
+
+## 功能概览
+
+| 能力 | 说明 |
+| --- | --- |
+| 原图上云 / 缩略图识别 | 识别小米云相册 JPG/PNG/WebP/HEIC 缩略图（含 `{"ext","sha1"}` 与无 `ext` 的 `{"sha1"}`）以及转码 MP4 视频（`com.xiaomi.micloud.sha1` / `MiCloudSHA1`），不会把缩略图塞进「仅本地」，也不会误传回云端 |
+| 四态视图筛选 | 顶部胶囊一键切换 `全部` / `可释放（双端均有）` / `仅本地` / `仅云端`，卡片左下角带存储状态角标 |
+| 双云端引擎切换 | **小米云相册模式**（直连 `i.mi.com/gallery/`，与原版互通）与 **小米云盘模式**（独立存入 `/PhotoVault/`，彻底解耦系统同步）随时切换 |
+| 零信任回读校验 | 普通上传、KSS 秒传和直接释放本地原件前，都会从云端下载地址完整回读字节并核对大小与 SHA-1（流式计算，不落盘副本） |
+| 原件保护总闸 | 默认开启「保护云端原件」（仅内存生效，重启/换号/切引擎自动恢复），阻止云端删图、彻底删除、双向删除及会引发联动的系统回收站操作 |
+| 同名防顶包拦截 | 双引擎上传前校验目标目录同名不同内容冲突，并锁定待上传文件的大小与 SHA-1，防止修改或缩略图顶替云端原件 |
+| HyperOS 风格时间轴 | 右侧快速时间轴胶囊滑块 + 年/月刻度 + 按需 EXIF/视频 GPS 逆地理编码日期标题 + 动态照片与流式云视频播放 |
+| Rust 原生核心 | `libaether_core.so` 承担 `ring` 硬件加速 SHA-1、EXIF/ISOBMFF 头部 O(1) `pread64` 解析、TLS 1.3 直连与 POSIX 原子释放，全架构 16 KB ELF 对齐 |
+
+## 工作方式
+
+```text
+手机本地 MediaStore（仅公共图片/视频，绝不碰 secretAlbum）
+   │
+   ├─► Rust 原生核心（libaether_core.so, 16 KB 对齐）
+   │     ├─ 头部解析：EXIF 0x9286 UserComment / MP4 com.xiaomi.micloud.sha1
+   │     ├─ 硬件加速流式 SHA-1（ring + pread64，不改动文件偏移）
+   │     └─ TLS 1.3 直连 / KSS 分片上传 / POSIX 零回收站原子释放
+   │
+   ├─► Room v5 本地索引与对账引擎（UnifiedReconciler）
+   │     ├─ 强一致（SHA-1 + Size）       ─► 双端都有（可释放）
+   │     ├─ 缩略图标记（isSlimThumbnail） ─► 关联云端原件（仅云端），绝不进「仅本地」
+   │     └─ 头部暂不可读（slimCheckPending）─► 暂缓展示与上传，下次扫描重检
+   │
+   └─► 双云端存储引擎（i.mi.com）
+         ├─ 小米云相册（/gallery/）：共享官方索引与缩略图
+         └─ 小米云盘（/drive/v2）：独立备份至 /PhotoVault/
+```
+
+## 安全边界与已知取舍
+
+- **Wi-Fi 流量开销**：因为上传后和直接释放前都会从云端完整回读校验原件，额外下载流量约等于本次校验的原件总大小，建议在 Wi-Fi 下执行批量上传和释放。日常浏览云图只拉轻量缩略图，不会触发回读。
+- **不覆盖本地旧文件**：点击「下载原图」时，新文件会在写入并回读 SHA-1 通过后才对系统相册可见，旧文件原样保留（重名时系统会自动加序号），避免误覆盖你编辑过的副本。
+- **后台绝不静默续删**：旧版中断或失败的云端删除不会在后台队列里自动重试；合并项若对应多份云端副本也会阻止直接删除。
+- **隐私隔离**：只扫描 Android 公共 `MediaStore.Images` 与 `MediaStore.Video`，不会触碰系统相册的 `MIUI/Gallery/cloud/secretAlbum` 私密相册目录及 `.sa`/`.sav`/`.lsa` 加密文件。
+- **系统相册回显**：直接释放本地原件后，系统小米相册是否自动回显云端缩略图及按需恢复，取决于机型、HyperOS 版本和系统同步开关状态，建议先用 1–2 张独立备份过的测试素材验证。
 
 ## 模块结构
 
 | 模块 | 说明 |
 | --- | --- |
-| `:app` | Android 客户端（Jetpack Compose + Material 3 + Room v5 + Coil + Media3 ExoPlayer + WorkManager），含 46 项单元测试 |
-| `:core:micloud` | 纯 JVM Kotlin 模块，封装 `CloudStorageProvider` 抽象、小米账号登录/无感续期（`passToken`）及云相册/云盘双协议客户端，含 56 项单元测试 |
-| `rust-core` | Rust 原生静态/动态库（`libaether_core.so`），含 33 项核心逻辑单元测试 |
+| `:app` | Android 客户端（Kotlin + Jetpack Compose + Material 3 + Room v5 + Coil + Media3 ExoPlayer + WorkManager），46 项单元测试 |
+| `:core:micloud` | 纯 JVM Kotlin 模块，封装 `CloudStorageProvider` 抽象、小米账号登录/无感续期（`passToken`）及云相册/云盘双协议，56 项单元测试 |
+| `rust-core` | Rust 原生库（`libaether_core.so`），提供 SHA-1、EXIF/MP4 解析、直连同步与原生释放，33 项单元测试 |
 
 ## 本地构建与测试
 
-### 运行单元测试
+需要 **JDK 21**、**Android SDK 35（Build Tools 35.0.0）**；重新编译原生库时另需 **Android NDK** 和 **Rust**。
 
 ```bash
-# Kotlin 单元测试（:core:micloud 56 + :app 46）
+# 1. 运行全部单元测试（Rust 33 + :core:micloud 56 + :app 46 = 135）
+cargo test --manifest-path rust-core/Cargo.toml
 ./gradlew :core:micloud:test :app:testDebugUnitTest
 
-# Rust 核心单元测试（33）
-cargo test --manifest-path rust-core/Cargo.toml
+# 2. 构建 Release APK（仓库已内置 16 KB 对齐的 arm64-v8a / armeabi-v7a .so）
+./gradlew :app:assembleRelease                     # 正式版（com.midrive.gallery）
+./gradlew -PaetherPreview=true :app:assembleRelease # 并存预览版（com.midrive.gallery.preview）
+./gradlew -PaetherAbiSplits=true :app:assembleRelease # 按架构拆包 + 通用包
 ```
 
-### 构建 Release APK
-
-仓库已内置最新编译好的 16 KB 对齐 `app/src/main/jniLibs/*/libaether_core.so`，配置好 Android SDK（`local.properties`）后可直接构建：
-
-```bash
-# 并存预览版
-./gradlew -PaetherPreview=true :app:assembleRelease
-
-# 原包名版本
-./gradlew :app:assembleRelease
-```
-
-两条命令共用输出位置 `app/build/outputs/apk/release/app-release-unsigned.apk`，请将所需的产物单独保存。Release 默认不再使用 debug 密钥。用 Android Build Tools 35 或更高版本对目标产物进行对齐、签名和验证。示例中的 AETHER_KEYSTORE 和 AETHER_ALIAS 分别指向你自己的密钥库文件和密钥别名。
+默认 Release 不使用 debug 密钥，请用 Build Tools 35+ 手动对齐和签名：
 
 ```bash
 zipalign -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
@@ -67,21 +135,7 @@ apksigner verify --verbose --print-certs Aether.apk
 zipalign -c -P 16 4 Aether.apk
 ```
 
-覆盖旧版还需要包名和签名匹配。原版 2.4.0 的签名证书 SHA-256 为 `fbab8b6b17611a972300f1f11fb1cca3244e4708ea05ac30bf0ec08e6c84d603`。预览版的本地测试密钥未加入仓库。请保管好自己的发布密钥。
-
-### 小米手机验收
-
-1. 先在独立位置备份一张普通照片、一张动态照片和一段视频，记录各原件 SHA-256。
-2. 只上传测试副本，核对同一账号的云相册中能否下载完整原件。关闭直接释放或撤销授权时，本地原片应保留。
-3. 在 Wi-Fi 下用单张测试副本确认释放。断网、临时取消和校验失败时，尚未提交的原件应保留。
-4. 在系统相册中等待同步，重启后确认同一条目仍在。使用系统相册的下载原图功能，核对字节指纹、拍摄时间和动态照片内容，再单独验证 Aether 下载。
-5. 使用两个测试账号确认退出、换号、引擎切换后不会显示旧缓存或继续执行旧任务。
-6. 授予照片和视频读取权限后等待本地扫描与云端索引完成。检查「仅本地」中没有带小米 UserComment 或视频标记的缩略图，普通小图片仍保留。核对已下载原图与同名旧预览分别保存在独立文件中。
-7. 在默认保护下，检查云端删除、双向删除、彻底删除均不可执行。用独立测试副本检查同名不同内容的上传被拒绝，原有云端文件保持完整。
-
-### 重新编译 Rust JNI 库（可选）
-
-参考 [`rust-core/.cargo/config.toml.example`](rust-core/.cargo/config.toml.example) 配置本地 Android NDK 路径后执行：
+重新编译 Rust 原生库（可选，参考 [`rust-core/.cargo/config.toml.example`](rust-core/.cargo/config.toml.example)）：
 
 ```bash
 cd rust-core
@@ -93,11 +147,15 @@ cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniL
 
 ## GitHub Actions CI 与自动多平台 Release
 
-- **持续测试（`.github/workflows/ci.yml`）**：每次推送到 `main` / `fix/**` / `feat/**` 或提交 PR 时自动运行：
-  - `rust-test`：运行全部 Rust 单元测试并核验仓库内 `libaether_core.so` 的 16 KB (`0x4000`) ELF 对齐。
-  - `android-unit-test`：运行 `:core:micloud:test` 与 `:app:testDebugUnitTest` 全部单元测试。
-  - `android-build-verify`：验证正式版与并存预览版 Release 构建及 `zipalign -c -P 16 4` 对齐检查。
-- **自动多架构 Release（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 GitHub Actions 页面手动触发 `workflow_dispatch` 时自动执行：
-  - 先跑通全量 Rust + Kotlin 单元测试，再通过矩阵并行交叉编译 16 KB 对齐的 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三架构 `libaether_core.so`。
-  - 通过 `-PaetherAbiSplits=true` 自动打包并发布分架构 APK（`arm64-v8a`、`armeabi-v7a`、`x86_64`、`universal`）+ 并存预览版 APK（`preview-arm64-v8a`、`preview-universal`）与 `SHA256SUMS.txt`。
-  - 在仓库 `Settings → Secrets and variables → Actions` 配置 `AETHER_KEYSTORE_BASE64`、`AETHER_KEYSTORE_PASSWORD`、`AETHER_KEY_ALIAS`、`AETHER_KEY_PASSWORD`（可选另配 `AETHER_PREVIEW_*`）后会自动使用 `apksigner` 签名并校验；未配置密钥时会自动产出 16 KB 对齐的 `-unsigned.apk`，绝不静默使用 debug 密钥。
+- **持续测试（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送 `main` / `fix/**` / `feat/**` 或提交 PR 时自动跑通全部 Rust 与 Kotlin 单测、验证仓库内 `.so` 的 16 KB ELF 对齐，并试构建正式版与预览版 Release APK 及 `zipalign -c -P 16 4` 校验。
+- **自动多平台 Release（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 Actions 页面手动触发时，先跑通全量测试，再矩阵编译 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三个架构的 16 KB 对齐 `libaether_core.so`，并自动发布分架构 APK、通用 APK、预览版 APK 与 `SHA256SUMS.txt`。
+
+如需自动签名发布的 APK，在仓库 `Settings → Secrets and variables → Actions` 配置以下 Secrets（未配置时自动产出 16 KB 对齐的 `-unsigned.apk`）：
+
+| Secret | 用途 |
+| --- | --- |
+| `AETHER_KEYSTORE_BASE64` | 发布密钥库文件的 Base64 编码 |
+| `AETHER_KEYSTORE_PASSWORD` | Keystore 密码 |
+| `AETHER_KEY_ALIAS` | Key 别名 |
+| `AETHER_KEY_PASSWORD` | Key 密码（留空则复用 Keystore 密码） |
+| `AETHER_PREVIEW_*`（可选） | 如需预览版使用独立签名密钥，可按同名加 `PREVIEW_` 配置 |

@@ -355,7 +355,7 @@ jobs:
           set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           {
-            echo "## Aether Gallery ${TAG} (versionName \`${VERSION}\`, versionCode \`${VERSION_CODE}\`)"
+            echo "## Aether ${TAG} (versionName \`${VERSION}\`, versionCode \`${VERSION_CODE}\`)"
             echo ""
             echo "### Multi-Platform / Multi-ABI Artifacts (Android 15+ 16 KB Aligned)"
             echo ""
@@ -398,7 +398,7 @@ jobs:
             gh release upload "$TAG" release-dist/* --clobber
             gh release edit "$TAG" --notes-file "$NOTES_FILE"
           else
-            ARGS=(release create "$TAG" release-dist/* --title "Aether Gallery ${TAG}" --notes-file "$NOTES_FILE" --target "${GITHUB_SHA}")
+            ARGS=(release create "$TAG" release-dist/* --title "Aether ${TAG}" --notes-file "$NOTES_FILE" --target "${GITHUB_SHA}")
             if [ "$IS_PRE" = "true" ]; then
               ARGS+=(--prerelease)
             fi
