@@ -28,13 +28,13 @@
 
 ## 为什么做这个项目
 
-用小米手机开着小米云相册，时间久了机身存储迟早见底。真正想动手清空间时，很容易碰到几个让人头疼的问题：
+用小米手机开着小米云相册，时间久了机身存储迟早见底。如果你仔细看过小米澎湃 OS 4 相册「优化存储空间 / 照片瘦身」的真实机制（详见拆解文章：[《小米澎湃 OS 4 相册「优化存储空间」与云同步删除机制深度拆解》](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/)），会发现系统自带那套同步和瘦身逻辑相当拧巴：
 
-- **双向联动删原片**：系统相册里把手机上的原图删掉，云端那份也会跟着进回收站；想单向腾出手机空间，反而提心吊胆。
-- **缩略图和原图混在一起**：系统优化存储后，本地留着一大堆几十 KB 的压缩缩略图和转码后的 720p 视频，不看详情很难分清哪些已经安全在云端、哪些还是没上传的本地原片。
-- **怕缩略图把原片顶包**：如果工具没认出小米自带的缩略图（包括无 `ext` 的 EXIF `{"sha1":"..."}` 或 MP4 里的 `com.xiaomi.micloud.sha1`），轻则把缩略图标成「仅本地」误导你，重则把压缩版又传回云端。
+- **四道硬门槛卡死瘦身**：剩余空间 ≥ 30 GiB 时后台自动瘦身直接装死；新拍的照片视频不管有没有传完云端，都要硬等 14–30 天才肯瘦身；灭屏、Wi-Fi、电量、温度（41°C）和 14 天强冷却层层卡着；截图、微信/社媒图、2 亿像素和 8K 素材更是静默跳过，永远不给瘦。
+- **双向联动删原片，没有「仅删本地」**：系统相册里把手机上的原图删掉，云端那份也会跟着进回收站；HyperOS 4 甚至在 FUSE 层拦截了不少外部清理旁路，想单向腾出手机空间总是提心吊胆。
+- **缩略图和原图混在一起，还怕被顶包**：本地同时躺着完整原片、几十 KB 的压缩缩略图和转码后的 720p 视频，界面上分不清谁在云端、谁仅在本地；如果工具没认出小米自带的缩略图标记（包括无 `ext` 的 EXIF `{"sha1":"..."}` 或 MP4 里的 `com.xiaomi.micloud.sha1`），轻则错标成「仅本地」，重则把缩略图又传回云端。
 
-Aether 做的事情很单纯：**把原图和原视频原原本本传到云端，本地只留缩略图或直接释放本地原件；云端原件不动，需要时再随时把完整原图拉回手机。**
+Aether 做的事情很单纯：**把原图和原视频原原本本传到云端，本地只留缩略图或直接释放本地原件；没有 14–30 天延迟和 30 GiB 门槛，想什么时候同步、想什么时候腾空间都可以自己定，云端原件不动、没有联动误删隐患，需要时随时把完整原图拉回手机。**
 
 ## 界面预览
 
@@ -144,16 +144,6 @@ cp target/aarch64-linux-android/release/libaether_core.so ../app/src/main/jniLib
 cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniLibs/armeabi-v7a/
 ```
 
-## GitHub Actions CI 与自动多平台 Release
+## 参考资料
 
-- **持续测试（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送 `main` / `fix/**` / `feat/**` 或提交 PR 时自动跑通全部 Rust 与 Kotlin 单测、验证仓库内 `.so` 的 16 KB ELF 对齐，并试构建 Release APK 及 `zipalign -c -P 16 4` 校验。
-- **自动多平台 Release（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 Actions 页面手动触发时，先跑通全量测试，再矩阵编译 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三个架构的 16 KB 对齐 `libaether_core.so`，并自动发布分架构 APK、通用 APK 与 `SHA256SUMS.txt`。
-
-如需自动签名发布的 APK，在仓库 `Settings → Secrets and variables → Actions` 配置以下 Secrets（未配置时自动产出 16 KB 对齐的 `-unsigned.apk`）：
-
-| Secret | 用途 |
-| --- | --- |
-| `AETHER_KEYSTORE_BASE64` | 发布密钥库文件的 Base64 编码 |
-| `AETHER_KEYSTORE_PASSWORD` | Keystore 密码 |
-| `AETHER_KEY_ALIAS` | Key 别名 |
-| `AETHER_KEY_PASSWORD` | Key 密码（留空则复用 Keystore 密码） |
+- [小米澎湃 OS 4 相册「优化存储空间」与云同步删除机制深度拆解](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/) — 基于 HyperOS 4 预装小米相册静态分析与真机实测，详细记录了自动瘦身四道门槛、静默黑名单、双向删除联动机制与常见踩坑点。

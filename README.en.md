@@ -28,13 +28,13 @@
 
 ## Why This Project Exists
 
-If you use Xiaomi Cloud Gallery on a Xiaomi phone, local storage eventually fills up. Cleaning up old photos and videos by hand runs into three recurring frustrations:
+If you use Xiaomi Cloud Gallery on a Xiaomi phone, local storage eventually fills up. Once you dig into how HyperOS 4's stock "Optimize Storage / Photo Slimming" actually works (see the technical deep dive: [HyperOS 4 Gallery "Optimize Storage" & Cloud Sync Deletion Analysis (ZH)](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/)), the stock sync and cleanup behavior turns out to be surprisingly restrictive:
 
-- **Two-way deletion**: Deleting a local original in the stock Gallery also sends the cloud copy to trash, making one-way space cleanup nerve-wracking.
-- **Compressed thumbnails mixed with originals**: After Xiaomi optimizes local storage, thousands of 50 KB JPEG previews and transcoded 720p MP4s remain in standard folders. It is hard to tell at a glance what is safely backed up versus what only lives on your phone.
-- **Risk of re-uploading thumbnails over originals**: Stock Xiaomi thumbnails come in multiple metadata formats—including EXIF `UserComment` JSON without `"ext"` (`{"sha1":"..."}`) and QuickTime `com.xiaomi.micloud.sha1` tags in transcoded MP4s. If a client misses them, they show up as "Local Only" or worse, get uploaded back to the cloud as low-res duplicates.
+- **Four rigid gates block storage optimization**: Auto-slimming stays idle whenever free storage is ≥ 30 GiB; newly shot photos and videos face a hard 14–30 day waiting period even after 100% cloud upload; background jobs require screen-off, Wi-Fi, > 20% battery, < 41°C board temperature, and a 14-day cooldown; and screenshots, social-app saves (resolution ≤ screen size), 200MP photos, and 8K media are silently skipped forever.
+- **Two-way deletion with no "delete local only"**: Deleting a local original in the stock Gallery also trashes the cloud copy, and HyperOS 4 intercepts common external cleanup workarounds at the FUSE layer—making manual space cleanup nerve-wracking.
+- **Compressed thumbnails mixed with originals**: Full originals, 50 KB JPEG previews, and transcoded 720p MP4s sit in the same folders. Stock thumbnails use multiple metadata formats—including EXIF `UserComment` JSON without `"ext"` (`{"sha1":"..."}`) and QuickTime `com.xiaomi.micloud.sha1` tags in MP4s—and missing them either mislabels previews as "Local Only" or risks uploading compressed copies back over cloud originals.
 
-Aether exists to do one job cleanly: **upload untouched originals to the cloud, keep only lightweight thumbnails (or free local originals outright) on the phone, and fetch the exact original back whenever you need it.**
+Aether exists to do one job cleanly: **upload untouched originals to the cloud, keep only lightweight thumbnails (or free local originals outright) on the phone—no 14–30 day wait, no 30 GiB lock, sync and reclaim space whenever you want without risking two-way cloud deletion, and pull the exact original back whenever you need it.**
 
 ## Screenshots
 
@@ -144,16 +144,6 @@ cp target/aarch64-linux-android/release/libaether_core.so ../app/src/main/jniLib
 cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniLibs/armeabi-v7a/
 ```
 
-## GitHub Actions CI & Multi-Platform Release
+## Further Reading
 
-- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on pushes to `main` / `fix/**` / `feat/**` and PRs to `main`. Executes all Rust & Kotlin unit tests, checks 16 KB (`0x4000`) ELF alignment on prebuilt `.so` files, and verifies the Release APK build with `zipalign -c -P 16 4`.
-- **Multi-Platform Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Triggered on `v*` tags (e.g., `v2.4.2`) or manually via `workflow_dispatch`. Runs the full test suite, matrix-compiles 16 KB aligned `libaether_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, packages per-ABI + universal APKs with `SHA256SUMS.txt`, and publishes a GitHub Release.
-
-To enable automatic APK signing in GitHub Releases, configure these repository Secrets under `Settings → Secrets and variables → Actions` (otherwise 16 KB aligned `-unsigned.apk` files are published):
-
-| Secret | Purpose |
-| --- | --- |
-| `AETHER_KEYSTORE_BASE64` | Base64-encoded release keystore file |
-| `AETHER_KEYSTORE_PASSWORD` | Keystore password |
-| `AETHER_KEY_ALIAS` | Signing key alias |
-| `AETHER_KEY_PASSWORD` | Key password (defaults to keystore password if omitted) |
+- [HyperOS 4 Gallery "Optimize Storage" & Cloud Sync Deletion Analysis (ZH)](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/) — Static analysis and on-device testing of HyperOS 4's stock Xiaomi Gallery, documenting the 4 slimming gates, silent skip rules, two-way deletion behavior, and common pitfalls.
