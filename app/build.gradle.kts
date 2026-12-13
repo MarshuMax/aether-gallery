@@ -7,6 +7,7 @@ plugins {
 }
 
 val previewInstall = providers.gradleProperty("aetherPreview").orNull == "true"
+val enableAbiSplits = providers.gradleProperty("aetherAbiSplits").orNull == "true"
 
 android {
     namespace = "com.midrive.gallery"
@@ -63,6 +64,21 @@ android {
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    if (enableAbiSplits) {
+        val supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            .filter { file("src/main/jniLibs/$it/libaether_core.so").exists() }
+        if (supportedAbis.isNotEmpty()) {
+            splits {
+                abi {
+                    isEnable = true
+                    reset()
+                    include(*supportedAbis.toTypedArray())
+                    isUniversalApk = true
+                }
+            }
         }
     }
 }

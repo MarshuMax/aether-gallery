@@ -90,3 +90,14 @@ cargo build --release --target armv7-linux-androideabi
 cp target/aarch64-linux-android/release/libaether_core.so ../app/src/main/jniLibs/arm64-v8a/
 cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniLibs/armeabi-v7a/
 ```
+
+## GitHub Actions CI 与自动多平台 Release
+
+- **持续测试（`.github/workflows/ci.yml`）**：每次推送到 `main` / `fix/**` / `feat/**` 或提交 PR 时自动运行：
+  - `rust-test`：运行全部 Rust 单元测试并核验仓库内 `libaether_core.so` 的 16 KB (`0x4000`) ELF 对齐。
+  - `android-unit-test`：运行 `:core:micloud:test` 与 `:app:testDebugUnitTest` 全部单元测试。
+  - `android-build-verify`：验证正式版与并存预览版 Release 构建及 `zipalign -c -P 16 4` 对齐检查。
+- **自动多架构 Release（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `git tag v2.4.2 && git push origin v2.4.2`）或在 GitHub Actions 页面手动触发 `workflow_dispatch` 时自动执行：
+  - 先跑通全量 Rust + Kotlin 单元测试，再通过矩阵并行交叉编译 16 KB 对齐的 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三架构 `libaether_core.so`。
+  - 通过 `-PaetherAbiSplits=true` 自动打包并发布分架构 APK（`arm64-v8a`、`armeabi-v7a`、`x86_64`、`universal`）+ 并存预览版 APK（`preview-arm64-v8a`、`preview-universal`）与 `SHA256SUMS.txt`。
+  - 在仓库 `Settings → Secrets and variables → Actions` 配置 `AETHER_KEYSTORE_BASE64`、`AETHER_KEYSTORE_PASSWORD`、`AETHER_KEY_ALIAS`、`AETHER_KEY_PASSWORD`（可选另配 `AETHER_PREVIEW_*`）后会自动使用 `apksigner` 签名并校验；未配置密钥时会自动产出 16 KB 对齐的 `-unsigned.apk`，绝不静默使用 debug 密钥。
