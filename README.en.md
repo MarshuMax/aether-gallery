@@ -37,6 +37,10 @@ If you use Xiaomi Cloud Gallery on a Xiaomi phone, local storage eventually fill
 
 Aether exists to do one job cleanly: **upload untouched originals to the cloud, keep only lightweight thumbnails (or free local originals outright) on the phone—no 14–30 day wait, no 30 GiB lock, sync and reclaim space whenever you want without risking two-way cloud deletion, and pull the exact original back whenever you need it.**
 
+## Demo Video
+
+https://github.com/user-attachments/assets/f0332c9c-98a2-491c-87bb-d6bce1204ab6
+
 ## Screenshots
 
 <p align="center">
