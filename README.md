@@ -18,6 +18,7 @@
   <img src="https://img.shields.io/badge/Rust%20Core-16%20KB%20Aligned-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 16 KB Aligned">
   <a href="https://github.com/MarshuMax/aether-gallery/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MarshuMax/aether-gallery/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <a href="https://github.com/MarshuMax/aether-gallery/releases"><img src="https://img.shields.io/github/v/release/MarshuMax/aether-gallery?style=flat-square&color=2563EB" alt="Release"></a>
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX-DO-FFB003?style=flat-square" alt="LINUX DO"></a>
 </p>
 
 > [!IMPORTANT]
@@ -143,6 +144,7 @@ cp target/aarch64-linux-android/release/libaether_core.so ../app/src/main/jniLib
 cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniLibs/armeabi-v7a/
 ```
 
-## 参考资料
+## 参考资料与社区
 
 - [小米澎湃 OS 4 相册「优化存储空间」与云同步删除机制深度拆解](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/) — 基于 HyperOS 4 预装小米相册静态分析与真机实测，详细记录了自动瘦身四道门槛、静默黑名单、双向删除联动机制与常见踩坑点。
+- [LINUX DO](https://linux.do/) — 欢迎在 LINUX DO 社区交流讨论。

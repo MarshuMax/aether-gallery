@@ -18,6 +18,7 @@
   <img src="https://img.shields.io/badge/Rust%20Core-16%20KB%20Aligned-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 16 KB Aligned">
   <a href="https://github.com/MarshuMax/aether-gallery/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MarshuMax/aether-gallery/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <a href="https://github.com/MarshuMax/aether-gallery/releases"><img src="https://img.shields.io/github/v/release/MarshuMax/aether-gallery?style=flat-square&color=2563EB" alt="Release"></a>
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX-DO-FFB003?style=flat-square" alt="LINUX DO"></a>
 </p>
 
 > [!IMPORTANT]
@@ -143,6 +144,7 @@ cp target/aarch64-linux-android/release/libaether_core.so ../app/src/main/jniLib
 cp target/armv7-linux-androideabi/release/libaether_core.so ../app/src/main/jniLibs/armeabi-v7a/
 ```
 
-## Further Reading
+## Further Reading & Community
 
 - [HyperOS 4 Gallery "Optimize Storage" & Cloud Sync Deletion Analysis (ZH)](https://notes.marshu.dpdns.org/hyperos4-gallery-cloud-slim-analysis/) — Static analysis and on-device testing of HyperOS 4's stock Xiaomi Gallery, documenting the 4 slimming gates, silent skip rules, two-way deletion behavior, and common pitfalls.
+- [LINUX DO](https://linux.do/) — Community discussion and feedback on LINUX DO.
