@@ -6,7 +6,7 @@
 <h1 align="center">Aether</h1>
 
 <p align="center">
-  An independent Android gallery for Xiaomi / HyperOS devices: keep full originals intact in the cloud, keep thumbnails or free local storage on-device, without triggering two-way cloud deletion.
+  A companion cloud sync utility for Xiaomi / HyperOS Gallery: keep full originals intact in the cloud, keep thumbnails or free local storage on-device, without triggering two-way cloud deletion.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 </p>
 
 > [!IMPORTANT]
-> Aether is an unofficial, open-source third-party client and is not affiliated with, maintained by, or endorsed by Xiaomi Inc. Use it at your own risk, and always keep an independent backup of irreplaceable media before freeing local storage.
+> Aether is an unofficial, open-source third-party companion tool and is not affiliated with, maintained by, or endorsed by Xiaomi Inc. Use it at your own risk, and always keep an independent backup of irreplaceable media before freeing local storage.
 
 > [!IMPORTANT]
 > Starting with v2.4.2, **Settings → Protect Cloud Originals** is **ON by default** (stored in memory only). While active, Aether blocks cloud trash, permanent purge, two-way deletion, and Android system trash requests that could propagate through HyperOS two-way sync—only allowing verified direct local release of backed-up originals. Temporarily unlocking resets automatically on process restart, sign-out, or cloud engine switch.
@@ -34,7 +34,7 @@ If you use Xiaomi Cloud Gallery on a Xiaomi phone, local storage eventually fill
 - **Two-way deletion with no "delete local only"**: Deleting a local original in the stock Gallery also trashes the cloud copy, and HyperOS 4 intercepts common external cleanup workarounds at the FUSE layer—making manual space cleanup nerve-wracking.
 - **Compressed thumbnails mixed with originals**: Full originals, 50 KB JPEG previews, and transcoded 720p MP4s sit in the same folders. Stock thumbnails use multiple metadata formats—including EXIF `UserComment` JSON without `"ext"` (`{"sha1":"..."}`) and QuickTime `com.xiaomi.micloud.sha1` tags in MP4s—and missing them either mislabels previews as "Local Only" or risks uploading compressed copies back over cloud originals.
 
-Aether exists to do one job cleanly: **upload untouched originals to the cloud, keep only lightweight thumbnails (or free local originals outright) on the phone—no 14–30 day wait, no 30 GiB lock, sync and reclaim space whenever you want without risking two-way cloud deletion, and pull the exact original back whenever you need it.**
+Aether's role is straightforward—it isn't meant to replace the stock Xiaomi Gallery, but to work alongside it as a **cloud sync and storage cleanup companion**: upload untouched originals to the cloud, keep only lightweight thumbnails (or free local originals outright) on the phone—no 14–30 day wait, no 30 GiB lock, sync and reclaim space whenever you want without risking two-way cloud deletion, and pull the exact original back whenever you need it.
 
 ## Demo Video
 
@@ -110,7 +110,7 @@ Local MediaStore (public Images & Video only; never touches secretAlbum)
 
 | Module | Description |
 | --- | --- |
-| `:app` | Android client (Kotlin, Jetpack Compose, Material 3, Room v5, Coil, Media3 ExoPlayer, WorkManager) — 46 unit tests |
+| `:app` | Android app (Kotlin, Jetpack Compose, Material 3, Room v5, Coil, Media3 ExoPlayer, WorkManager) — 46 unit tests |
 | `:core:micloud` | Pure JVM Kotlin library for `CloudStorageProvider`, Xiaomi auth / `passToken` renewal, and Gallery + Drive protocols — 56 unit tests |
 | `rust-core` | Native Rust library (`libaether_core.so`) for SHA-1, EXIF/MP4 parsing, HTTP/KSS I/O, and atomic release — 33 unit tests |
 
